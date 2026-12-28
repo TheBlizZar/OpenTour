@@ -143,6 +143,7 @@ class State:
         self.ranking: dict = {}
         self.deactivation_log: list[dict] = []
         self.festival_result_log: dict[str, dict] = {}
+        self.bans: dict[str, dict] = {}
         self.last_seen: dict[str, int] = {}
         self.overwritten: dict[str, int] = {}
         self.retired: dict[str, str] = {}
@@ -159,6 +160,7 @@ class State:
         self.ranking = raw.get("ranking", {})
         self.deactivation_log = copy.deepcopy(raw.get("deactivations", []))
         self.festival_result_log = copy.deepcopy(raw.get("festival_results", {}))
+        self.bans = copy.deepcopy(raw.get("bans", {}))
 
     def save(self) -> None:
         started = time.perf_counter()
@@ -171,6 +173,7 @@ class State:
                     "ranking": self.ranking,
                     "deactivations": self.deactivation_log,
                     "festival_results": self.festival_result_log,
+                    "bans": self.bans,
                 }
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +275,17 @@ class State:
     def deactivation_of(self, player_id: str) -> dict | None:
         return next((r for r in self.deactivation_log
                      if r.get("player_id") == player_id and r.get("reactivated_at") is None), None)
+
+    def ban_of(self, player_id: str) -> dict | None:
+        ban = self.bans.get(player_id)
+        return ban if ban is not None and (ban.get("until") is None or now() < ban["until"]) else None
+
+    def was_banned(self, token: str) -> bool:
+        player_id = self.retired.get(token)
+        return player_id is not None and self.ban_of(player_id) is not None
+
+    def hidden_ids(self) -> set[str]:
+        return self.deactivated_ids() | {player_id for player_id in self.bans if self.ban_of(player_id)}
 
     def deactivated_ids(self) -> set[str]:
         return {r["player_id"] for r in self.deactivation_log if r.get("reactivated_at") is None}

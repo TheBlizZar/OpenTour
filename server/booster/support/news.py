@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from booster.core import settings
 from booster.game.economy import zz
 from sks import pb
 
 NEWS_FILE = Path(__file__).resolve().parent / "news" / "news.json"
+OWN_FILE = Path(__file__).resolve().parents[2] / "data" / "news.json"
 BANNERS_FILE = Path(__file__).resolve().parent / "news" / "shop_banners.json"
 BANNERS_OPENED_AT = 1789538400
 _BANNER_FIELDS = ("key", "path", "size", "category", "jump_target_scene", "title_label")
@@ -124,8 +126,16 @@ class _File:
 
 class NewsStore(_File):
 
-    def __init__(self, path: Path = NEWS_FILE):
+    def __init__(self, path: Path = NEWS_FILE, own: Path | None = None):
         super().__init__(path, lambda raw: [News.from_json(n) for n in raw.get("news", [])])
+        self.own = _File(own, self.parse) if own is not None else None
+
+    @property
+    def customised(self) -> bool:
+        return self.own is not None and self.own.path.is_file()
+
+    def all(self) -> list:
+        return self.own.all() if self.customised else super().all()
 
     def visible(self, now: int | None = None) -> list[News]:
         now = int(time.time()) if now is None else now
@@ -161,7 +171,7 @@ class Banners(_File):
 
     def entries(self, region: str, exclude: set[str]) -> list[dict]:
         out = []
-        for b in self.all():
+        for b in self.all() if settings.get("news.shop_banners") else ():
             if b["key"] in exclude:
                 continue
             extra = {"priority": 0, "is_force_display": False, "category": b["category"],
@@ -173,7 +183,7 @@ class Banners(_File):
                         7: body.replace("\n", "\r\n").encode("utf-8")})
         return out
 
-STORE = NewsStore()
+STORE = NewsStore(own=OWN_FILE)
 BANNERS = Banners()
 
 def list_page(player, language: str) -> bytes:

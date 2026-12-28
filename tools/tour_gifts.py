@@ -57,13 +57,14 @@ def with_keys(index: int, line: str, entries: list[dict]) -> list[dict]:
                                 "key": T.key_for(index, line, e["kind"], n)}.items())))
     return out
 
-def tier(index: int, first_index: int) -> dict:
+def tier(index: int, first_index: int, coins: int = 1) -> dict:
     points = FIRST_POINTS + (index - first_index) * SPACING
-    free, passed = rewards_at(points)
+    free, passed = [[{**e, "num": e["num"] * coins} if e.get("id") == COIN else e for e in line]
+                    for line in rewards_at(points)]
     return {"index": index, "points": points,
             T.FREE: with_keys(index, T.FREE, free), T.PASS: with_keys(index, T.PASS, passed)}
 
-def config_for(official: list[list], max_points: int = DEFAULT_MAX_POINTS) -> dict:
+def config_for(official: list[list], max_points: int = DEFAULT_MAX_POINTS, coins: int = 1) -> dict:
     if max_points < FIRST_POINTS or (max_points - FIRST_POINTS) % SPACING:
         raise ValueError(f"max points must be {FIRST_POINTS} + a multiple of {SPACING}, not {max_points}")
     if not official or official[-1][0] >= FIRST_POINTS:
@@ -71,7 +72,7 @@ def config_for(official: list[list], max_points: int = DEFAULT_MAX_POINTS) -> di
     first = len(official)
     return {"version": 1, "season": T.SEASON, "official_tiers": first, "official_sha256": T.official_digest(official),
             "first_points": FIRST_POINTS, "spacing": SPACING, "max_points": max_points,
-            "tiers": [tier(first + n, first) for n in range((max_points - FIRST_POINTS) // SPACING + 1)]}
+            "tiers": [tier(first + n, first, coins) for n in range((max_points - FIRST_POINTS) // SPACING + 1)]}
 
 def render(config: dict) -> str:
     head = {k: v for k, v in config.items() if k != "tiers"}

@@ -5,6 +5,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache
 from pathlib import Path
 
+from booster.core import settings
 from booster.game.economy import unzz, zz
 from sks import pb
 
@@ -25,13 +26,29 @@ def load(key: str) -> dict[int, list[bytes]] | None:
     return parts
 
 @lru_cache(maxsize=None)
-def tiers(key: str) -> tuple[tuple[str, int, tuple[bytes, ...]], ...]:
+def shipped_tiers(key: str) -> tuple[tuple[str, int, tuple[bytes, ...]], ...]:
     parts = load(key)
     if not parts or not parts[1]:
         return ()
     return tuple((pb.get_str(tier, 1), unzz(int(pb.get(tier, 2, 0) or 0)),
                   tuple(v for f, w, v in pb.iter_fields(tier) if f == 4 and w == pb.WIRE_LEN))
                  for f, w, tier in pb.iter_fields(parts[1][0]) if f == 4 and w == pb.WIRE_LEN)
+
+def tiers(key: str) -> tuple[tuple[str, int, tuple[bytes, ...]], ...]:
+    shipped = shipped_tiers(key)
+    mine = settings.get("economy.pipes").get(key)
+    if not mine:
+        return shipped
+    changed = tuple((name, mine.get(name, count), lots) for name, count, lots in shipped)
+    return changed if problem(key, mine) is None else shipped
+
+def problem(key: str, counts: dict[str, int]) -> str | None:
+    shipped = {name: count for name, count, _lots in shipped_tiers(key)}
+    if len(shipped) < 2 or set(counts) != set(shipped):
+        return "Unknown pipe"
+    if sum(counts.values()) != sum(shipped.values()):
+        return f"The total must stay {sum(shipped.values())}"
+    return None
 
 def _weight(lot: bytes) -> int:
     return unzz(int(pb.get(lot, 3, 0) or 0))
@@ -57,6 +74,7 @@ def definition(key: str, player) -> bytes | None:
         return None
     left = remaining(player, key)
     total_left = sum(left.values())
+    full = {name: count for name, count, _lots in tiers(key)}
     out = []
     for f, v in pb.decode_pairs(parts[1][0]):
         if f == 4 and isinstance(v, pb.Raw):
@@ -65,7 +83,9 @@ def definition(key: str, player) -> bytes | None:
             tier_weight = sum(_weight(lot) for lot in lots)
             pairs = []
             for pf, pv in pb.decode_pairs(v.data):
-                if pf == 3:
+                if pf == 2:
+                    pv = zz(full.get(tier, 0))
+                elif pf == 3:
                     pv = zz(left.get(tier, 0))
                 elif pf == 4 and isinstance(pv, pb.Raw):
                     rate = _rate(left.get(tier, 0), total_left, _weight(pv.data), tier_weight)

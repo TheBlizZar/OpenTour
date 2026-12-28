@@ -9,10 +9,12 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO / "tools"), str(REPO / "server"), str(REPO / "server" / "tools")]
 
 import msgpack_preserve as MP
+from booster.game.season import FOREVER
 from libs import rotation as R
 
 S_DURATIONS, S_JUGEM = 22, 28
 UTC = dt.timezone.utc
+CALENDAR, NONE = "calendar", "none"
 
 def easter(year: int) -> dt.date:
     a, b, c = year % 19, year // 100, year % 100
@@ -57,17 +59,22 @@ def _current_or_next(calendar, now: int) -> dict[str, tuple[int, int]]:
                 out[name] = (opened, closed)
     return out
 
-def rows(now: int) -> tuple[list[list], list[list]]:
-    deco = sorted(_current_or_next(durations, now).items(), key=lambda kv: kv[1])
-    skins = sorted(_current_or_next(jugem, now).items(), key=lambda kv: kv[1])
+def _chosen(calendar, now: int, choice: str, name: str) -> list[tuple[str, tuple[int, int]]]:
+    if choice == CALENDAR:
+        return sorted(_current_or_next(calendar, now).items(), key=lambda kv: kv[1])
+    return [] if choice == NONE else [(name.format(choice), (now - R.DAY, FOREVER))]
+
+def rows(now: int, decoration: str = CALENDAR, lakitu: str = CALENDAR) -> tuple[list[list], list[list]]:
+    deco = _chosen(durations, now, decoration, "{}Duration")
+    skins = _chosen(jugem, now, lakitu, "Jugem{}00")
     return ([[name, o, c] for name, (o, c) in deco], [[o, c, name] for name, (o, c) in skins])
 
-def live(now: int) -> list[str]:
-    deco, skins = rows(now)
+def live(now: int, decoration: str = CALENDAR, lakitu: str = CALENDAR) -> list[str]:
+    deco, skins = rows(now, decoration, lakitu)
     return [r[0] for r in deco if r[1] <= now <= r[2]] + [r[2] for r in skins if r[0] <= now <= r[1]]
 
-def apply(season, now: int) -> bool:
-    deco, skins = rows(now)
+def apply(season, now: int, decoration: str = CALENDAR, lakitu: str = CALENDAR) -> bool:
+    deco, skins = rows(now, decoration, lakitu)
     changed = False
     for index, wanted in ((S_DURATIONS, deco), (S_JUGEM, skins)):
         node = season[index]
@@ -78,8 +85,8 @@ def apply(season, now: int) -> bool:
             changed = True
     return changed
 
-def describe(now: int) -> str:
-    return f"seasonal: {', '.join(live(now)) or 'nothing live'}"
+def describe(now: int, decoration: str = CALENDAR, lakitu: str = CALENDAR) -> str:
+    return f"seasonal: {', '.join(live(now, decoration, lakitu)) or 'nothing live'}"
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Seasonal decorations and Lakitu skins (Season[22], Season[28])")

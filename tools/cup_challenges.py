@@ -13,7 +13,7 @@ from libs import new_dv, rotation as R
 
 CUPS_CONFIG = REPO / "server" / "booster" / "game" / "config" / "challenge_cups.json"
 TOP_EVENTS, S_COIN = 4, 16
-CUP_COURSES, CUP_BONUS = 4, 15
+CUP_COURSES, CUP_ID, CUP_BONUS = 4, 6, 15
 CC_COURSE_ID = 1
 EV_ID, EV_REFERENCE, EV_RULE, EV_KEY, EV_CONFIG = 0, 1, 2, 3, 11
 NEVER_CUP_RULES = {4, 6, 35, 64}
@@ -123,18 +123,24 @@ def rotating_cups(season, config: tuple[int | None, bool]) -> list:
     return [c for c in cups if c.kind == "array" and len(c) > CUP_BONUS and c[CUP_BONUS].kind == "array"
             and len(c[CUP_BONUS]) == 1]
 
-def apply(node, pool: list[dict], day: int, config: tuple[int | None, bool] = (None, True)) -> dict:
+def apply(node, pool: list[dict], day: int, config: tuple[int | None, bool] = (None, True),
+          fixed: dict[str, int] | None = None, daily: bool = True) -> dict:
     cups = rotating_cups(R.season_node(node), config)
     courses = [[c[CC_COURSE_ID].value for c in cup[CUP_COURSES].items] for cup in cups]
-    chosen = plan(courses, pool, day)
-    changed = 0
-    for cup, entry in zip(cups, chosen):
+    by_id = {e["event_id"]: e for e in pool}
+    todays = plan(courses, pool, day) if daily else [by_id.get(cup[CUP_BONUS][0].value) for cup in cups]
+    wanted = {int(cup): by_id[event] for cup, event in (fixed or {}).items() if event in by_id}
+    pairs = [(cup, cs, wanted.get(cup[CUP_ID].value, entry)) for cup, cs, entry in zip(cups, courses, todays)]
+    pairs = [(cup, cs, entry) for cup, cs, entry in pairs if entry is not None]
+    chosen, changed = [entry for _cup, _cs, entry in pairs], 0
+    for cup, _cs, entry in pairs:
         if cup[CUP_BONUS][0].value != entry["event_id"]:
             cup[CUP_BONUS][0].set(entry["event_id"])
             changed += 1
-    on_track = sum(_base(e["reference"]) in {_base(c) for c in cs} for cs, e in zip(courses, chosen))
+    on_track = sum(_base(e["reference"]) in {_base(c) for c in cs} for _cup, cs, e in pairs)
     return {"day": day, "cups": len(chosen), "pool": len(pool), "distinct": len({e["event_id"] for e in chosen}),
-            "on_track": on_track, "changed": changed, "plan": [e["event_id"] for e in chosen]}
+            "on_track": on_track, "changed": changed, "plan": [e["event_id"] for e in chosen],
+            "by_cup": {str(cup[CUP_ID].value): e["event_id"] for cup, _cs, e in pairs}}
 
 def apply_coin_rush(node, pool: list[dict], day: int) -> dict | None:
     setting = R.season_node(node)[S_COIN]

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
 import json
-import os
 import secrets
 import threading
 import time
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from booster.auth import mii_qr, mii_ver4
-from booster.core import hosts
+from booster.core import hosts, settings
 
 NA_CLIENT_ID = "5dbf84c0c704b31b"
 CODE_TTL = 300
@@ -23,8 +23,6 @@ SESSION_TOKEN_TTL = 2 * 365 * 86400
 ID_TOKEN_TTL = 900
 ADULT_BIRTHDAY = "1990-01-01"
 AUTHORIZE_PATH = "/connect/1.0.0/authorize"
-NA_COUNTRY = os.environ.get("BOOSTER_NA_COUNTRY", "US")
-NA_LANGUAGE = os.environ.get("BOOSTER_NA_LANGUAGE", "en-US")
 MII_RENDERER = "https://mii-unsecure.ariankordi.net"
 
 Response = tuple[int, dict[str, str], Any]
@@ -32,15 +30,20 @@ Response = tuple[int, dict[str, str], Any]
 NICK_MAX = 10
 
 PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title></head>
 <body>
 <form method="get" action="{action}">
+<h1>{name}</h1>
 {hidden}
-<p>Enter username</p>
-<input name="local_nickname" maxlength="{nick_max}" required autofocus>
-<button type="submit">OK</button>
+{message}<p>Enter username</p>
+<input name="local_nickname" maxlength="{nick_max}" value="{value}" required autofocus>
+{code}<button type="submit">OK</button>
 </form>
 </body></html>
+"""
+
+CODE_FIELD = """<p>Code for a new username</p>
+<input name="local_code" maxlength="32" autocomplete="off">
 """
 
 MII_PAGE = """<!doctype html>
@@ -87,6 +90,9 @@ MII_SAVED = """<!doctype html>
 </body></html>
 """
 
+class SignInRefused(Exception):
+    pass
+
 class LocalAccounts:
     def __init__(self, directory: Path):
         self.path = directory / ".local_accounts.json"
@@ -101,7 +107,35 @@ class LocalAccounts:
         tmp.write_text(json.dumps(self.accounts, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
 
-    def sign_in(self, nickname: str) -> dict[str, str] | None:
+    @staticmethod
+    def _may_register(count: int, code: str) -> None:
+        mode, limit = settings.get("accounts.registration"), settings.get("accounts.limit")
+        if mode == "closed":
+            raise SignInRefused("New usernames are closed")
+        if limit and count >= limit:
+            raise SignInRefused("This server is full")
+        if mode == "code" and not hmac.compare_digest(code.strip().encode(), settings.get("accounts.code").encode()):
+            raise SignInRefused("Wrong code" if code.strip() else "A new username needs the code of this server")
+
+    def rename(self, account_id: str, username: str) -> bool:
+        username = " ".join(username.split())[:NICK_MAX]
+        with self._lock:
+            if account_id not in self.accounts or not username or any(
+                    a != account_id and acc.get("username", "").casefold() == username.casefold()
+                    for a, acc in self.accounts.items()):
+                return False
+            self.accounts[account_id]["username"] = username
+            self._save()
+        return True
+
+    def remove(self, account_id: str) -> bool:
+        with self._lock:
+            if self.accounts.pop(account_id, None) is None:
+                return False
+            self._save()
+        return True
+
+    def sign_in(self, nickname: str, code: str = "") -> dict[str, str] | None:
         nickname = " ".join(nickname.split())[:NICK_MAX]
         if not nickname:
             return None
@@ -110,6 +144,9 @@ class LocalAccounts:
             for account_id, acc in self.accounts.items():
                 if acc.get("username", "").casefold() == key:
                     return {"account_id": account_id, **acc}
+            self._may_register(len(self.accounts), code)
+            if not settings.allowed_name(nickname):
+                raise SignInRefused("This username is not allowed")
             account_id = secrets.token_hex(8)
             self.accounts[account_id] = {"username": nickname}
             self._save()
@@ -126,10 +163,14 @@ class LocalAccounts:
                                               "mii_studio_data": studio.hex(), "mii_name": name})
             self._save()
 
-    def page(self, action: str, query: dict[str, str]) -> bytes:
+    def page(self, action: str, query: dict[str, str], message: str = "") -> bytes:
         hidden = "\n".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
                            for k, v in query.items() if not k.startswith("local_"))
-        return PAGE.format(action=html.escape(action), hidden=hidden, nick_max=NICK_MAX).encode("utf-8")
+        return PAGE.format(action=html.escape(action), hidden=hidden, nick_max=NICK_MAX,
+                           name=html.escape(settings.get("server.name")),
+                           value=html.escape(query.get("local_nickname", "")[:NICK_MAX]),
+                           message=f"<p>{html.escape(message)}</p>\n" if message else "",
+                           code=CODE_FIELD if settings.get("accounts.registration") == "code" else "").encode("utf-8")
 
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -174,7 +215,10 @@ class NaPortal:
                 or query.get("session_token_code_challenge_method") != "S256"):
             return 400, {}, {"error": "invalid_request"}
 
-        account = self.local.sign_in(query.get("local_nickname", ""))
+        try:
+            account = self.local.sign_in(query.get("local_nickname", ""), query.get("local_code", ""))
+        except SignInRefused as refused:
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, self.local.page("authorize", query, str(refused))
         if account is None:
             return 200, {"Content-Type": "text/html; charset=utf-8"}, self.local.page("authorize", query)
 
@@ -213,12 +257,13 @@ class NaPortal:
             return 401, {}, {"error": "invalid_token"}
         account_id = claims["sub"]
         now = int(time.time())
+        country, language = settings.get("server.country"), settings.get("server.language")
         id_token = self.auth.sign_na({"sub": account_id, "aud": body.get("client_id", ""),
-                                      "typ": "id_token", "country": NA_COUNTRY, "iat": now,
+                                      "typ": "id_token", "country": country, "iat": now,
                                       "exp": now + ID_TOKEN_TTL})
         user: dict[str, Any] = {"id": account_id, "nickname": claims.get("nickname") or "Player",
                                 "isChild": False, "birthday": ADULT_BIRTHDAY,
-                                "gender": "unknown", "country": NA_COUNTRY, "language": NA_LANGUAGE}
+                                "gender": "unknown", "country": country, "language": language}
         if claims.get("email"):
             user["email"] = claims["email"]
         mii = self.mii_object(account_id)

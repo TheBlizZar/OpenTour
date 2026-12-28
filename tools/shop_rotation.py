@@ -66,17 +66,24 @@ def build_pool(tree) -> list[dict]:
                               "sort": row[F_SORT]})
     return sorted(best.values(), key=lambda e: e["id"])
 
-def catalog_entry(row) -> dict | None:
+def priced(cost_type: int, amount: int, percent: int) -> int:
+    return max(1, round(amount * percent / 100)) if cost_type == COST_VC and amount > 0 else amount
+
+def limited(cost_type: int, official: int, limit: int) -> int:
+    return limit if limit and cost_type in (COST_COIN, COST_VC) else official
+
+def catalog_entry(row, percent: int = 100, limit: int = 0) -> dict | None:
     cost = row[F_COST]
     if cost[K_TYPE] not in (COST_COIN, COST_VC) or not cost[K_KEY]:
         return None
-    return {"id": row[F_ID], "key": cost[K_KEY], "cost": [cost[K_TYPE], cost[K_AMOUNT]], "limit": row[F_LIMIT],
+    return {"id": row[F_ID], "key": cost[K_KEY], "cost": [cost[K_TYPE], priced(cost[K_TYPE], cost[K_AMOUNT], percent)],
+            "limit": limited(cost[K_TYPE], row[F_LIMIT], limit),
             "contents": row[F_CONTENTS], "depends": row[F_CONDITION][C_DEPENDENCY], "name": row[F_NAME]}
 
-def build_catalog(tree) -> list[dict]:
+def build_catalog(tree, percent: int = 100, limit: int = 0) -> list[dict]:
     out, keys = [], set()
     for row in offer_rows(tree):
-        entry = catalog_entry(row)
+        entry = catalog_entry(row, percent, limit)
         if entry is not None and entry["key"] not in keys:
             keys.add(entry["key"])
             out.append(entry)
@@ -131,6 +138,13 @@ def select(day: int, pool: list[dict], n: int = OFFERS_PER_DAY) -> list[dict]:
         return []
     start = (day * n) % len(ranked)
     return [ranked[(start + k) % len(ranked)] for k in range(min(n, len(ranked)))]
+
+def customise(node, percent: int, limit: int) -> None:
+    for row in offers_node(node).items if percent != 100 or limit else ():
+        kind, amount, most = row[F_COST][K_TYPE].value, row[F_COST][K_AMOUNT], row[F_LIMIT]
+        for field, value in ((amount, priced(kind, amount.value, percent)), (most, limited(kind, most.value, limit))):
+            if field.value != value:
+                field.set(value)
 
 def offers_node(node, section: int = SHOP_SECTION):
     sec = node[section]

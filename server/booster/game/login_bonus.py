@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from booster.core import settings
 from booster.game import economy, item_payload
 from booster.game.unlock_items import dump_save, parse_save, profile_flags, save_fields
 
@@ -7,21 +8,13 @@ KEY = '118'
 DAY_SECONDS = 86400
 REFRESH_SECONDS = 6 * 3600
 UNLIMITED_END = 32503680000
-REWARDS = (
-    (90001, 500),
-    (90404, 3),
-    (90408, 3),
-    (90412, 3),
-    (90001, 1000),
-    (90500, 1),
-    (90307, 1),
-)
+DAYS = len(settings.LOGIN_REWARDS)
 
 def day_at(timestamp: int) -> int:
     return (timestamp - REFRESH_SECONDS) // DAY_SECONDS
 
 def reward_message(index: int) -> dict:
-    item_id, amount = REWARDS[index]
+    item_id, amount = settings.get("economy.login_rewards")[index]
     return {1: 1, 2: item_payload.encode(item_id, amount)}
 
 def _enable_after_cup(raw: bytes) -> bytes:
@@ -55,11 +48,11 @@ def prepare(player) -> bool:
 def message(player, timestamp: int) -> dict:
     progress = player.login_bonus
     total = progress.get('total', 0)
-    count = (total - 1) % len(REWARDS) + 1 if total else 0
+    count = (total - 1) % DAYS + 1 if total else 0
     inv_id = progress.get('inventory')
     pending = player.inventories.get(inv_id)
     steps = []
-    for index in range(len(REWARDS)):
+    for index in range(DAYS):
         step = {1: index < count, 2: index + 1,
                 5: [{1: reward_message(index), 2: economy.zz(economy.INVENTORY_TTL)}]}
         if index + 1 == count and pending:
@@ -71,6 +64,8 @@ def message(player, timestamp: int) -> dict:
 
 def count_up(player, timestamp: int) -> tuple[dict, bool]:
     changed = prepare(player)
+    if not settings.get("economy.login_bonus"):
+        return {2: economy.zz(timestamp)}, changed
     progress = player.login_bonus
     day = day_at(timestamp)
     if day <= progress.get('last_day', day - 1):
@@ -78,7 +73,7 @@ def count_up(player, timestamp: int) -> tuple[dict, bool]:
         if day == progress['last_day'] and progress.get('inventory') in player.inventories:
             response[1] = [message(player, timestamp)]
         return response, changed
-    index = progress['total'] % len(REWARDS)
+    index = progress['total'] % DAYS
     inv = economy.new_inventory(player, reward_message(index), economy.SOURCE_LOGIN_BONUS)
     if index == 0:
         progress['cycle_started'] = day * DAY_SECONDS + REFRESH_SECONDS

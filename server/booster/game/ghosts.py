@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import struct
 import threading
 from pathlib import Path
 
-from booster.core import hosts
+from booster.core import hosts, settings
 from sks import pb
 
 _SAFE = re.compile(r"^[A-Za-z0-9_\-]+$")
@@ -52,6 +53,22 @@ class GhostStore:
             self._remember(ghost_id, player_id, course, pb.encode_pairs(meta).hex())
         return self._entry(ghost_id, player_id, course, meta)
 
+    def forget(self, player_id: str) -> int:
+        if not _SAFE.match(player_id):
+            return 0
+        with self._lock:
+            mine = [gid for gid, e in self.index.items() if e["player"] == player_id]
+            for gid in mine:
+                self.index.pop(gid)
+            if mine:
+                tmp = self.index_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.index), encoding="utf-8")
+                tmp.replace(self.index_path)
+        folder = self.dir / player_id
+        if folder.is_dir():
+            shutil.rmtree(folder)
+        return len(mine)
+
     def _entry(self, ghost_id: str, player_id: str, course: str, meta) -> bytes:
         url = f"https://{hosts.API_HOST}/ghosts/{player_id}/{course}/{ghost_id}"
         return pb.encode_pairs([(1, ghost_id), (2, player_id), *meta, (11, url)])
@@ -60,13 +77,14 @@ class GhostStore:
                exclude: set[str] | None = None) -> list[bytes]:
         exclude = exclude if exclude is not None else set()
         own = sorted(((g, e) for g, e in self.index.items()
-                      if e["course"] == course and e["player"] != player_id and g not in exclude),
+                      if settings.get("ghosts.players") and e["course"] == course and e["player"] != player_id and g not in exclude),
                      key=lambda ge: abs(_score(bytes.fromhex(ge[1]["meta"])) - level) if level is not None else 0.0)
         out: list[bytes] = []
         for gid, e in own[:limit]:
             out.append(self._entry(gid, e["player"], course, pb.decode_pairs(bytes.fromhex(e["meta"]))))
             exclude.add(gid)
-        pool = sorted((e for e in self._pool_for(course) if e["id"] not in exclude),
+        usable = self._pool_for(course) if settings.get("ghosts.pool") else []
+        pool = sorted((e for e in usable if e["id"] not in exclude),
                       key=lambda e: abs(e.get("score", 0.0) - level) if level is not None else 0.0)
         for e in pool[:limit - len(out)]:
             url = f"https://{hosts.API_HOST}/ghosts/pool/{e['course']}/{e['id']}"

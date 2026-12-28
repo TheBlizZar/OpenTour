@@ -116,17 +116,24 @@ def latest_per_matchup(fests: list[dict]) -> list[int]:
             latest[key] = fest
     return [f["id"] for f in sorted(latest.values(), key=lambda f: f["opened"])]
 
-def schedule_for(fests: list[dict], start: int = F.EPOCH, period_days: int = PERIOD_DAYS) -> dict:
+def shortest_period(fests: list[dict]) -> int:
+    return max((-(-(f["shop_closed"] + 1 - f["opened"] + R.DAY) // R.DAY) for f in fests), default=PERIOD_DAYS)
+
+def schedule_for(fests: list[dict], start: int = F.EPOCH, period_days: int = PERIOD_DAYS,
+                 enabled: bool = True, matchups: list[int] = ()) -> dict:
+    if not enabled:
+        return {"enabled": False, "segments": []}
     order = latest_per_matchup(fests)
+    order = [i for i in matchups if i in order] or order
     if not order:
         return {"segments": []}
     stamp = dt.datetime.fromtimestamp(start, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"segments": [{"start": stamp, "period_days": period_days, "order": order}]}
 
-def build(source) -> dict[str, dict]:
+def build(source, **options) -> dict[str, dict]:
     names, items = read_messages(source)
     data, teams = export(source.tree, names, items)
-    return {"festivals": data, "teams": teams, "schedule": schedule_for(data["festivals"])}
+    return {"festivals": data, "teams": teams, "schedule": schedule_for(data["festivals"], **options)}
 
 def text(data: dict) -> str:
     return json.dumps(data, indent=1, ensure_ascii=False) + "\n"

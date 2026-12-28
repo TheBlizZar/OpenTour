@@ -8,6 +8,7 @@ import re
 import threading
 import time
 
+from booster.core import settings
 from booster.game import economy, rank_race, ranking_ai
 from booster.game.config import CONFIG_DIR
 from sks.gateway import SksError
@@ -126,7 +127,7 @@ class WeeklyRankings:
             return best
         found, laps = self.race_laps(player.player_id, slot, score)
         if found:
-            if laps == RANKED_LAPS:
+            if laps == RANKED_LAPS or not settings.get('ranked.two_laps'):
                 return rank_race.record_course(entry, course, cc, score, meta)
             LOG.info('Ranked Cup %s: %s %s=%d ignored (%s laps)', key, player.player_id, course, score, laps)
             return best
@@ -173,7 +174,7 @@ class WeeklyRankings:
 
     def resolve_ranked(self, player_ids, slot, laps, score):
         now = int(self.clock())
-        accepted = laps == RANKED_LAPS
+        accepted = laps == RANKED_LAPS or not settings.get('ranked.two_laps')
         for pid in player_ids:
             player = self.state.players.get(pid)
             for key, entry in (player.rank_race.items() if player is not None else ()):
@@ -276,7 +277,7 @@ class WeeklyRankings:
         rules = self.config['promotion_sets'][str(term['promotion_set'])]
         rewards = self.config['reward_sets'][str(term['reward_set'])]
         leagues = self.config['grouping_sets'][str(term['grouping_set'])]
-        gone = self.state.deactivated_ids()
+        gone = self.state.hidden_ids()
         for group in entry['groups']:
             players = [self.state.players[pid] for pid in group['players']
                        if pid not in gone and pid in self.state.players]

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import struct
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 import lz4.block
 import msgpack
+
+from booster.core import settings
+from booster.core.files import derived, reloading
 
 _EXT = 99
 MAX_SAVE_BYTES = 2_000_000
@@ -23,7 +25,6 @@ _MII_KEY = 8
 _MII_SELECTED = (416, 420)
 _WORLD_MII = "worldmii"
 _CONSUMABLE = 21
-TICKET_NUM = 999
 INFINITE_TICKETS = (90307, 90311, 90315,
                     90607, 90611, 90615,
                     90404, 90408, 90412,
@@ -36,19 +37,19 @@ class _Ids(dict):
     def __missing__(self, key):
         return []
 
-@lru_cache(maxsize=1)
+@reloading(_IDS_PATH)
 def _ids() -> dict[str, list[int]]:
     data = json.loads(_IDS_PATH.read_text()) if _IDS_PATH.is_file() else {}
     return _Ids(data)
 
-@lru_cache(maxsize=1)
+@derived(_ids)
 def _offered() -> dict[int, list[int]]:
     ids = _ids()
     obtainable = set(ids.get("obtainable_badges", []))
     return {cat: [i for i in ids[name] if not (cat == _BADGES and i in obtainable)]
             for cat, name in _CATS.items()}
 
-@lru_cache(maxsize=1)
+@derived(_ids)
 def _mii_drivers() -> set[int]:
     return set(_ids().get("mii_drivers", []))
 
@@ -177,7 +178,8 @@ def _item_lists(groups: list) -> dict[int, list]:
 def ensure_all_items(value: bytes | None, earned: Callable[[], set[int]] | None = None,
                      mii_key: Callable[[], str | None] | None = None,
                      repair_world_miis: Callable[[], None] | None = None) -> bytes | None:
-    if not value:
+    unlock, tickets = settings.get("economy.unlock_all"), settings.get("economy.unlimited_tickets")
+    if not value or not (unlock or tickets):
         return value
     repaired = False
     try:
@@ -186,9 +188,9 @@ def ensure_all_items(value: bytes | None, earned: Callable[[], set[int]] | None 
         lists = _item_lists(groups)
         if _DRIVERS not in lists:
             return value
-        ids = _ids()
+        ids = _ids() if unlock else _Ids()
         changed = False
-        mii_set = _mii_drivers()
+        mii_set = _mii_drivers() if unlock else set()
         _mii_cache: list = []
 
         def _mii() -> str | None:
@@ -215,7 +217,7 @@ def ensure_all_items(value: bytes | None, earned: Callable[[], set[int]] | None 
             if drop:
                 badges[:] = [e for e in badges if id(e) not in drop]
                 changed = True
-        for cat, offered in _offered().items():
+        for cat, offered in _offered().items() if unlock else ():
             entries = lists[cat]
             have = {e[2] for e in entries if isinstance(e, list) and len(e) > 2}
             for item_id in offered:
@@ -244,13 +246,14 @@ def ensure_all_items(value: bytes | None, earned: Callable[[], set[int]] | None 
             lists[_CONSUMABLE] = cons
             groups.append([_ITEM_LIST, [_CONSUMABLE, cons]])
         by_id = {e[2]: e for e in cons if isinstance(e, list) and len(e) > 3}
-        for tid in INFINITE_TICKETS:
+        amount = settings.get("economy.tickets")
+        for tid in INFINITE_TICKETS if tickets else ():
             e = by_id.get(tid)
             if e is None:
-                cons.append(_consumable_entry(tid, TICKET_NUM))
+                cons.append(_consumable_entry(tid, amount))
                 changed = True
-            elif type(e[3]) is not int or e[3] < TICKET_NUM:
-                e[3] = TICKET_NUM
+            elif type(e[3]) is not int or e[3] < amount:
+                e[3] = amount
                 changed = True
         if not changed:
             out = value

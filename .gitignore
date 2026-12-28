@@ -19,6 +19,7 @@ data/
 /server/booster/game/config/tour_gifts.json
 /server/booster/game/config/weekly_rankings.json
 /server/booster/support/news/shop_banners.json
+/server/booster/game/all_items_ids.json
 *.json.new
 
 # Built client artifacts

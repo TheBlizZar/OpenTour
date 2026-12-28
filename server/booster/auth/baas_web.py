@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from booster.auth.service import AuthService
+from booster.core import settings
 
 ANALYTICS_CONFIG = {"mode": "V1", "immediateReporting": True, "reportingPeriod": 10_000}
 
@@ -62,7 +63,7 @@ class BaasWeb:
         entries = body if isinstance(body, list) else [body or {}]
         print(f"    [profanity] {[e.get('text') for e in entries if isinstance(e, dict)]}")
         return [{"language": e.get("language", "en"), "text": e.get("text", ""),
-                 "dictionaryType": e.get("dictionaryType", "nickname"), "valid": True}
+                 "dictionaryType": e.get("dictionaryType", "nickname"), "valid": settings.allowed_name(str(e.get("text", "")))}
                 for e in entries if isinstance(e, dict)]
 
     def push_channel(self, m: re.Match, body: Any) -> Any:

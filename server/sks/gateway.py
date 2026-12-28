@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -50,6 +51,8 @@ class SksError(Exception):
 SESSION_OVERWRITTEN = 7
 WRONG_CLIENT_TIME = 9
 PLAYER_DEACTIVATED = 16
+PLAYER_BANNED = 17
+UNDER_MAINTENANCE = 35
 
 class SksPlainError(Exception):
 
@@ -64,6 +67,7 @@ class Gateway:
     max_clock_skew: int | None = None
     clock_session: Callable[[Request], str | None] | None = None
     observe: Callable[[Request], None] | None = None
+    maintenance: Callable[[], dict | None] | None = None
     _resumed: dict[str, int] = field(default_factory=dict, repr=False)
 
     def derive_key(self, req_id: str) -> bytes:
@@ -79,6 +83,9 @@ class Gateway:
                 self.observe(req)
             except Exception as exc:
                 print(f"    [observe] {type(exc).__name__}: {exc}")
+        period = self.maintenance() if self.maintenance is not None else None
+        if period is not None:
+            raise SksPlainError(UNDER_MAINTENANCE, 503, json.dumps(period, separators=(",", ":")))
         client = req.inner.client_time
         if self.max_clock_skew is not None and client is not None \
                 and abs(int(time.time()) - client) > self.max_clock_skew:

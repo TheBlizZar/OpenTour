@@ -10,7 +10,9 @@ sys.path[:0] = [str(REPO / "server"), str(REPO / "tools")]
 
 import msgpack
 
+from booster.core import settings
 from libs import new_dv
+from libs.lock import publishing
 
 TITLE, LABEL = "OpenTour", "opentour"
 SEASON, LOCALES = 194, 20
@@ -168,15 +170,17 @@ def tag(title=TITLE, label=LABEL):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=f"Publish a data version where season {SEASON} is named --title")
-    ap.add_argument("--title", default=TITLE)
+    ap.add_argument("--title", default=None, help="default: the name set in the panel, or OpenTour")
     ap.add_argument("--cdn", type=Path, default=new_dv.CDN_DIR, help="downloaded CDN tree (read and written)")
     ap.add_argument("--setting", type=Path, default=new_dv.SHIPPED_SETTING, help="source Setting.bin")
     ap.add_argument("--out-setting", type=Path, default=new_dv.GENERATED_SETTING)
     args = ap.parse_args(argv)
-    if not args.title or "\0" in args.title:
+    title = settings.get("season.name") if args.title is None else args.title
+    if not title or "\0" in title:
         raise SystemExit("invalid --title")
-    new_dv.publish(tag(args.title), retitle, lambda catalog, read: title_packs(catalog, read, LABEL, args.title),
-                   cdn=args.cdn, setting=args.setting, out_setting=args.out_setting)
+    with publishing(args.out_setting):
+        new_dv.publish(tag(title), retitle, lambda catalog, read: title_packs(catalog, read, LABEL, title),
+                       cdn=args.cdn, setting=args.setting, out_setting=args.out_setting)
     return 0
 
 if __name__ == "__main__":

@@ -23,12 +23,13 @@ if str(ROOT) not in sys.path:
 from booster.auth.baas_web import BaasWeb
 from booster.auth.na_portal import AUTHORIZE_PATH, NaPortal
 from booster.auth.service import AuthService
-from booster.core import hosts, perf, request_log
+from booster.core import hosts, perf, request_log, settings
 from booster.core.state import State
 from booster.game import festival_results, miis
 from booster.game.ghosts import GhostStore
 from booster.game.izumo_keys import IzumoKeyStore
 from booster.game.weekly_rankings import WeeklyRankings
+from booster.panel.web import Panel
 from booster.sakasho.routes import Routes
 from booster.support import site as support_site
 from sks.gateway import Gateway, SksPlainError
@@ -59,10 +60,13 @@ class Handler(BaseHTTPRequestHandler):
     auth: AuthService
     baas: BaasWeb
     na: NaPortal
+    panel: Panel
     quiet: bool = False
     _sent: int = 0
 
     def do_POST(self) -> None:
+        if self.panel.owns(self.path):
+            return self._timed("panel", 0, lambda: self.panel.handle(self))
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         req_id = self.headers.get("X-Sks-Req-Id", "")
@@ -75,6 +79,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "players": len(self.routes.state.players)})
         if self.path.startswith("/cdn/"):
             return self._timed("cdn", 0, self._cdn)
+        if self.panel.owns(self.path):
+            return self._timed("panel", 0, lambda: self.panel.handle(self))
         self._timed("web", 0, lambda: self._web("GET", b""))
 
     def _cdn(self) -> None:
@@ -252,6 +258,15 @@ def _live_session(routes: Routes, req):
     session = routes.state.sessions.get(req.session_token) if req.session_token else None
     return session if session is not None and session.alive else None
 
+def maintenance_period() -> dict | None:
+    if not settings.get("server.maintenance"):
+        return None
+    now, end = int(time.time()), settings.get("server.maintenance_end")
+    stamp = lambda at: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    if end is None:
+        return {"OpenedAt": stamp(now - 60)}
+    return {"OpenedAt": stamp(now - 60), "ClosedAt": end} if stamp(now) < end else None
+
 def build(state_path: Path = STATE_PATH, *, trace: bool = False):
     state = State(state_path)
     auth = AuthService(state, state_path.with_name("server_rsa_key.pem"))
@@ -268,7 +283,7 @@ def build(state_path: Path = STATE_PATH, *, trace: bool = False):
         request_log.set_player(session.player_id if session is not None else routes.player_id_of(req))
 
     gateway = Gateway(handler=routes.handle, max_clock_skew=MAX_CLOCK_SKEW, clock_session=clock_session,
-                      observe=observe)
+                      observe=observe, maintenance=maintenance_period)
     return gateway, routes, auth, BaasWeb(auth, rankings), NaPortal(auth)
 
 def _purge_sessions(state: State) -> None:
@@ -299,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
     gateway, routes, auth, baas, na = build(args.state, trace=args.trace)
     Handler.gateway, Handler.routes, Handler.auth, Handler.baas, Handler.na = gateway, routes, auth, baas, na
     Handler.quiet = args.quiet
+    Handler.panel = Panel(routes, auth, na)
+    Handler.panel.start_worker()
     routes.rankings.start_worker()
     festival_results.start_worker(routes.state)
     threading.Thread(target=_purge_sessions, args=(routes.state,), name="maintenance", daemon=True).start()

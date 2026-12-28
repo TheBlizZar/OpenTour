@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from functools import lru_cache
 
+from booster.core.files import derived, reloading
 from booster.game.config import CONFIG_DIR
 
 PATH = CONFIG_DIR / "tour_gifts.json"
@@ -19,7 +19,7 @@ def key_prefix(index: int, line: str, season: int = SEASON) -> str:
 def key_for(index: int, line: str, kind: str, n: int) -> str:
     return f"{key_prefix(index, line)}_{'item' if kind == 'item' else 'treasure'}_{n}"
 
-@lru_cache(maxsize=1)
+@reloading(PATH)
 def config() -> dict:
     if not PATH.is_file():
         return {"tiers": []}
@@ -38,7 +38,7 @@ def reward_of(entry: dict) -> dict:
         return {1: 3, 2: json.dumps(spec, separators=(",", ":"))}
     raise ValueError(f"unknown tour gift reward kind {entry.get('kind')!r}")
 
-@lru_cache(maxsize=1)
+@derived(config)
 def _rewards() -> dict[str, dict]:
     return {entry["key"]: reward_of(entry)
             for tier in tiers() for line in (FREE, PASS) for entry in tier[line]}

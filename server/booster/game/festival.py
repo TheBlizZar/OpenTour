@@ -4,8 +4,8 @@ import datetime as dt
 import json
 import re
 from dataclasses import dataclass
-from functools import lru_cache
 
+from booster.core.files import derived, reloading
 from booster.game import economy
 from booster.game.config import CONFIG_DIR
 from booster.game.economy import zz
@@ -23,7 +23,7 @@ _TERM = re.compile(r"^Fes_(\d+)-(\d+)$")
 _OWNER_KEY = re.compile(r"^weekly_event_festival_(\d+)-(\d+)_item_0$")
 _WAPPEN_KEY = re.compile(r"^weekly_event_festival_(?:winner|loser)_wappen_\d+_\d+_(\d+)_item_0$")
 
-@lru_cache(maxsize=1)
+@reloading(CONFIG_DIR / "festivals.json")
 def _config() -> dict:
     path = CONFIG_DIR / "festivals.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"festivals": [], "shops": {}}
@@ -31,11 +31,11 @@ def _config() -> dict:
 def festivals() -> list[dict]:
     return _config()["festivals"]
 
-@lru_cache(maxsize=1)
+@derived(lambda: _config())
 def _by_id() -> dict[int, dict]:
     return {f["id"]: f for f in festivals()}
 
-@lru_cache(maxsize=1)
+@reloading(CONFIG_DIR / "festival_teams.json")
 def teams_config() -> dict:
     path = CONFIG_DIR / "festival_teams.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"drivers": {}, "festivals": {}}
@@ -73,6 +73,8 @@ def _make(n: int, fest: dict, opened: int) -> Edition:
 def build_schedule(raw: dict | None, fests: list[dict] | None = None) -> tuple[Segment, ...]:
     fests = festivals() if fests is None else fests
     by_id = {f["id"]: f for f in fests}
+    if raw and raw.get("enabled") is False:
+        return ()
     if not raw or not raw.get("segments"):
         return (Segment(EPOCH, PERIOD, tuple((f["id"],) for f in fests)),) if fests else ()
     out: list[Segment] = []
@@ -100,10 +102,14 @@ def build_schedule(raw: dict | None, fests: list[dict] | None = None) -> tuple[S
         out.append(Segment(start, period, slots, first))
     return tuple(out)
 
-@lru_cache(maxsize=1)
-def schedule() -> tuple[Segment, ...]:
+@reloading(CONFIG_DIR / "festival_schedule.json")
+def _schedule_config() -> dict | None:
     path = CONFIG_DIR / "festival_schedule.json"
-    return build_schedule(json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+@derived(_schedule_config, lambda: _config())
+def schedule() -> tuple[Segment, ...]:
+    return build_schedule(_schedule_config())
 
 @dataclass(frozen=True)
 class Edition:
@@ -199,7 +205,7 @@ def achievement_reward(key: str) -> dict | None:
         return item_reward(item) if item is not None else None
     return None
 
-@lru_cache(maxsize=1)
+@derived(lambda: _config())
 def _wappen_keys() -> dict[str, int]:
     return {w["key"]: w["item"] for fest in festivals() for side in ("winner", "loser")
             for w in fest.get("rewards", {}).get(side, {}).get("wappen", []) if w.get("key")}

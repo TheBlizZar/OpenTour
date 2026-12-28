@@ -6,12 +6,13 @@ import secrets
 import time
 from functools import lru_cache
 
+from booster.core import settings
 from booster.game import tour_gifts
 from booster.game.config import CONFIG_DIR
 from sks import pb
 
 VC_KEY = "vc_01"
-INFINITE_RUBIES: int | None = 99_999
+INFINITE_RUBIES = 99_999
 INVENTORY_TTL = 28 * 86400
 SOURCE_LOGIN_BONUS = 1
 SOURCE_ACHIEVEMENT = 4
@@ -60,20 +61,23 @@ def receive(player, inv_id: str) -> dict | None:
             player.tickets[key] = player.tickets.get(key, 0) + int(spec.get("amount", 1))
     return entry
 
+def unlimited(currency: str = VC_KEY) -> bool:
+    return currency == VC_KEY and settings.get("economy.unlimited_rubies")
+
 def balance_message(player, currency: str = VC_KEY) -> dict:
-    if currency == VC_KEY and INFINITE_RUBIES is not None:
+    if unlimited(currency):
         amount = INFINITE_RUBIES
     else:
         amount = int(player.currencies.get(currency, 0))
     return {1: currency, 2: ({1: zz(amount), 3: zz(amount)} if amount else {})}
 
 def affordable(player, amount: int, currency: str = VC_KEY) -> bool:
-    if currency == VC_KEY and INFINITE_RUBIES is not None:
+    if unlimited(currency):
         return True
     return int(player.currencies.get(currency, 0)) >= amount
 
 def spend(player, amount: int, currency: str = VC_KEY) -> None:
-    if currency == VC_KEY and INFINITE_RUBIES is not None:
+    if unlimited(currency):
         return
     player.currencies[currency] = max(0, player.currencies.get(currency, 0) - amount)
 

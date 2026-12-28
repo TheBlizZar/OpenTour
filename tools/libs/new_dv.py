@@ -20,7 +20,7 @@ import msgpack
 
 import msgpack_preserve as MP
 from booster.game.masters import GENERATED_DIR, MASTERS_DIR
-from booster.game.season import extend
+from booster.game.season import FOREVER, TAIL, extend
 from libs.nabe_catalog import (EXTRA_VERSION_PATH_V400, decode_catalog_raw, encode_catalog_raw, pack_id_hash,
                                unwrap_msgpack_lz4, wrap_msgpack_lz4, xxh32)
 from libs.setting_master import parse_setting
@@ -123,6 +123,17 @@ def endless(plain):
     roundtrip(out, "endless MasterData")
     return out, moved
 
+def close_season(node, end):
+    moved = 0
+    for leaf in _walk(node):
+        value = _seconds(leaf.value) if leaf.kind == "scalar" else None
+        if value is None or not FOREVER - TAIL <= value <= FOREVER:
+            continue
+        at = end - (FOREVER - value)
+        leaf.set(msgpack.Timestamp(at, leaf.value.nanoseconds) if isinstance(leaf.value, msgpack.Timestamp) else at)
+        moved += 1
+    return moved
+
 def _read_pack(src, pack):
     path = src / pack_filename(pack)
     if not path.is_file():
@@ -145,7 +156,10 @@ def edit_master_plain(plain, block, edit, dv, revision):
         raise ValueError("new MasterData does not carry the new data version")
     return out
 
-def new_setting(blob, dv, revision):
+def new_setting(blob, dv, revision, ends_at=None):
+    if ends_at is not None:
+        from setting_bin import set_end
+        blob = set_end(blob, ends_at)
     before = parse_setting(blob)
     node = roundtrip(unwrap_msgpack_lz4(blob), "Setting")
     block = next(n for n in _walk(node) if n.kind == "array"
@@ -322,7 +336,7 @@ def _install(dest, src, files, links):
     return counts
 
 def publish(tag, edit_master=None, edit_packs=None, *, cdn=CDN_DIR, setting=SHIPPED_SETTING,
-            out_setting=GENERATED_SETTING, revision=None, log=print):
+            out_setting=GENERATED_SETTING, revision=None, ends_at=None, log=print):
     if opentour_keys.using_sample():
         raise SystemExit("keys file is the committed sample; provide a real keys/keys.json")
     blob = setting.read_bytes()
@@ -334,7 +348,7 @@ def publish(tag, edit_master=None, edit_packs=None, *, cdn=CDN_DIR, setting=SHIP
     platforms = [p for p in PLATFORMS if (platform_dir(cdn, block.data_version, p) / "catalog").is_file()]
     if not platforms:
         raise SystemExit(f"no downloaded catalog for dv {block.data_version} under {cdn}; run tools/fetch_resources.py")
-    new = new_setting(blob, dv, revision)
+    new = new_setting(blob, dv, revision, ends_at)
     if out_setting.is_file() and out_setting.read_bytes() != new:
         raise SystemExit(f"{out_setting} exists with other content "
                          f"(dv {parse_setting(out_setting.read_bytes()).data_version}); remove it first")

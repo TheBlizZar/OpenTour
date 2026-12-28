@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import re
+
 def _link(locale: str, page: str, label: str) -> str:
     return f'<a href="/support/{locale}/{page}">{label}</a>'
+
+KEPT = re.compile(r"(Each OpenTour server|Chaque serveur OpenTour|the OpenTour build tool|build d'OpenTour)|OpenTour")
+
+def named(content: str, name: str) -> str:
+    return KEPT.sub(lambda m: m.group(1) or name, content)
 
 LABELS = {
     "fr": {

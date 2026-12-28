@@ -110,9 +110,9 @@ def search(state, body: bytes) -> bytes:
     wanted = {typed_code(v.decode("utf-8", "replace")) for v in _entries(body, 1)} - {""}
     if not wanted:
         return pb.encode({1: []})
-    found = []
+    found, hidden = [], state.hidden_ids()
     for p in state.players.values():
-        if state.deactivation_of(p.player_id) is not None:
+        if p.player_id in hidden:
             continue
         for key, m in p.miis.items():
             try:

@@ -31,7 +31,7 @@ def by_code(state: State, code: str) -> Player | None:
     if len(code) != 12:
         return None
     found = state.player_by_friend_code(code)
-    if found is not None and state.deactivation_of(found.player_id) is not None:
+    if found is not None and found.player_id in state.hidden_ids():
         return None
     return found
 
@@ -69,7 +69,7 @@ def send(state: State, me: Player, to_id: str, routes: list[int],
     if to_id == me.player_id:
         raise FriendError(400, RESOURCE_CONFLICT, "cannot send a friend request to oneself")
     other = state.players.get(to_id)
-    if other is None or state.deactivation_of(to_id) is not None:
+    if other is None or to_id in state.hidden_ids():
         raise FriendError(400, RESOURCE_CONFLICT, "player not found")
     if to_id in me.friends:
         me.sent_friend_requests.pop(to_id, None)

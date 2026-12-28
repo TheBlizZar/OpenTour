@@ -1,93 +1,53 @@
 # OpenTour
 
-Private server for [Mario Kart Tour](https://en.wikipedia.org/wiki/Mario_Kart_Tour), frozen on the last official season.
-The official service ended on September 30, 2026.
+Open-source server for Mario Kart Tour 4.0.0, frozen on the last official season.
 
-No game assets and no keys are included, you need your own copy of the game.
-The only game data in the repo are official server responses: `Setting.bin` (season end moved to 2089) and the pipe lotteries.
-
-## Requirements
-
-- `keys/keys.json` with the game keys (see `keys/keys.sample.json` for the shape; the server needs them to decrypt the game data).
-- Python 3.11
-- A Linux server with nginx and a domain with a Let's Encrypt certificate
-- A client built for your server (host, TLS and end-of-service handled on the client side; not part of this repo)
-
-```
-pip install -r requirements.txt
-```
+You need your own copy of the game, a domain, and a Linux server with nginx and Python 3.11.
 
 ## Setup
 
-1. Get a Linux server with a domain and a Let's Encrypt certificate (nginx config in `deploy/`).
-2. Put your `keys/keys.json` in place.
-3. Run, in order:
+1. Get `OpenTourPatcher.exe` from the [releases](https://github.com/TheBlizZar/OpenTour/releases) (Windows). Its Keys tab makes `keys.json` and `mkt_4.0.0.zdict` from your APK, put them in `keys/`.
+2. Set up nginx, see `deploy/`.
+3. Install:
 
 ```
+pip install -r requirements.txt
+cp .env.example .env
 python tools/fetch_resources.py --minimal
 python tools/season_title.py
 ```
 
-- `fetch_resources.py --minimal` downloads only the files the tools need into `resources/cdn/`, the server redirects the rest to the official CDN. Without `--minimal` it downloads everything.
-- `season_title.py` makes the endless season and names it "OpenTour". It is required: without it the game crashes while loading.
-
-4. `cp .env.example .env`, put your domains in it, and start the three services (see Running).
-5. Give your players a client built for your server. Each player enters a username on first launch.
-6. Optional: run `rotate.py` every day (see Rotations) and put the ghost pool from the releases in `server/data/ghost_pool/`.
-
-## Keys
-
-`keys/keys.json` holds the game's own keys (see `keys/keys.sample.json` for the shape): the Sakasho
-cipher keys, the item-payload AES key/IV, and the Nabe asset keys (catalog salts, zstd dictionary).
-They decrypt everything the game exchanges: the API payloads, the save inventory, and the asset
-catalog and packs. They live inside your own copy of the game (the APK's native libraries and
-il2cpp metadata) and are read out of it; the extraction is not part of this repo. The keys are
-needed both to **download** the data (`fetch_resources.py` decrypts the catalog) and to **serve**
-it, so put `keys/keys.json` in place before anything else.
-
-## Game data
-
-The game downloads its data from your server (`https://<your domain>/cdn`):
-
-- the files the tools regenerate (catalog, MasterData, texts) are built on your server from your own download and served from `resources/cdn/`;
-- every other file is redirected to the official CDN.
-
-If the official CDN goes down, run `fetch_resources.py` without `--minimal` while it still answers: the server then serves everything itself.
-
-## Running
-
-| Service   | Command                                                | Port |
-|-----------|--------------------------------------------------------|------|
-| Booster   | `python server/run.py`                                 | 18084 |
-| Realtime  | `python server/tools/izumo_listen.py --udp-port 11401` | 18401 TCP, 11401 UDP |
-| NAT check | `python server/natcheck.py`                            | 33334, 34543-34545 UDP |
-
-nginx config: see `deploy/`.
-
-Mii: open `https://booster.example.com/baas/mii` to import a Mii QR code.
-
-## Rotations
+4. Put your domains in `.env`, then start the three services:
 
 ```
-python tools/rotate.py
+python server/run.py
+python server/tools/izumo_listen.py --udp-port 11401
+python server/natcheck.py
 ```
 
-Publishes the day's shop, cup challenges, 100/150cc, Team Rally, Ranked Cup and seasonal decorations as a new data version.
-Run it every day at 06:00 UTC, restart the server after the first run:
+5. In the Patcher tab, make the APK or IPA for your server. Keep `opentour.keystore` for updates, and sign the IPA with AltStore, SideStore or Sideloadly.
 
-```
-1 6 * * * cd /path/to/OpenTour && python tools/rotate.py >> rotate.log 2>&1
-```
+> [!WARNING]
+> Your domain needs a real certificate, like Let's Encrypt. The game refuses a self-signed one (error 806-2728).
+> The patched game doesn't check the certificate for its game traffic, so avoid networks you don't trust.
 
-## Tools
+## Panel
 
-- `tools/setting_bin.py`: show or change the season dates.
-- `tools/shop_rotation.py`, `cup_challenges.py`, `pvp_rules.py`, `festival_schedule.py`, `seasonal.py`, `weekly_rankings.py`: `plan` shows what `rotate.py` will do.
-- `tools/tour_gifts.py`: longer Tour Gifts ladder (`rotate.py --gifts`).
-- `tools/anonymize_ghost_pool.py`: anonymize a ghost pool.
+Set `OPENTOUR_PANEL_PASSWORD` in `.env` (12 characters or more), then open `/panel/` on your server.
 
-The ghost pool is too big for git, it is available in the releases. Put it in `server/data/ghost_pool/`.
+"Publish every day" changes the shop, challenges and events daily. Without the panel, run `python tools/rotate.py` every day at 06:01 UTC.
+
+## Extras
+
+- Ghosts: unzip `ghost_pool.zip` from the releases in `server/data/`.
+- Mii QR codes: `/baas/mii` on your server.
+- The official CDN still serves most files. Run `fetch_resources.py` without `--minimal` to keep a full copy.
+
+## Credits
+
+- Ghosts provided by Apex
+- Fonts: [Hanken Grotesk](https://fonts.google.com/specimen/Hanken+Grotesk), [Unbounded](https://fonts.google.com/specimen/Unbounded) (SIL OFL)
 
 ## License
 
-GPL-3.0
+GPL-3.0. Nintendo's files aren't covered: `Setting.bin`, `PlayerSkillParameter.bin` and the pipe contents are official server responses.

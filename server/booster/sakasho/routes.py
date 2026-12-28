@@ -2,23 +2,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import os
 import re
 import secrets
 import struct
 import time
 
-from booster.core import hosts
+from booster.core import hosts, settings
 from booster.core.state import Player, State, cas_of
 from booster.game import (account_reset, economy, event_race, festival, friend_coins, friends, grants, login_bonus,
                           lotteries, masters, miis, rank_race, shop)
 from booster.game.economy import now, zz
 from booster.support import news
 from sks import pb
-from sks.gateway import PLAYER_DEACTIVATED, SESSION_OVERWRITTEN, Request, SksError, SksPlainError
+from sks.gateway import PLAYER_BANNED, PLAYER_DEACTIVATED, SESSION_OVERWRITTEN, Request, SksError, SksPlainError
 
 KINDEX_EPOCH_HOURS = 80452
-ACCOUNT_BUSY_WINDOW = int(os.environ.get("OPENTOUR_ACCOUNT_BUSY_S", "60"))
 ROOM_TOKEN_KEY = "PvPRoomToken"
 ROOM_TOKEN_TTL_S = 24 * 3600
 PURCHASE_ILLEGAL_ARGUMENT, PURCHASE_INSUFFICIENT_VC, PURCHASE_RESOURCE_NOT_FOUND = 1, 11, 12
@@ -63,9 +61,13 @@ class Routes:
         if player is None:
             if self.state.was_deactivated(req.session_token):
                 raise SksPlainError(PLAYER_DEACTIVATED)
+            if self.state.was_banned(req.session_token):
+                raise SksPlainError(PLAYER_BANNED)
             if self.state.was_overwritten(req.session_token):
                 raise SksPlainError(SESSION_OVERWRITTEN)
             raise SksError(401, "Unauthorized")
+        if self.state.ban_of(player.player_id) is not None:
+            raise SksPlainError(PLAYER_BANNED)
         return player
 
     def player_id_of(self, req: Request) -> str:
@@ -114,8 +116,12 @@ class Routes:
         if self.state.deactivation_of(user_id) is not None:
             print(f"    [session] refusée : {user_id} a remis sa partie à zéro (désactivé)")
             raise SksPlainError(PLAYER_DEACTIVATED)
+        if self.state.ban_of(user_id) is not None:
+            print(f"    [session] refusée : {user_id} est banni")
+            raise SksPlainError(PLAYER_BANNED)
         player = self.state.get_or_create_player(user_id)
-        session = self.state.open_session(player.player_id, _claim(token, _JWT_DID), ACCOUNT_BUSY_WINDOW)
+        session = self.state.open_session(player.player_id, _claim(token, _JWT_DID),
+                                          settings.get("server.busy_seconds"))
         if session is None:
             print(f"    [session] refusée : {player.player_id} déjà connecté sur un autre appareil")
             raise SksPlainError(SESSION_OVERWRITTEN)
@@ -498,7 +504,7 @@ class Routes:
         return handler(self._player(req), req.body)
 
     def _rank_rivals(self, player, term: str, keys: list[str]):
-        gone = self.state.deactivated_ids()
+        gone = self.state.hidden_ids()
         pool = {pid: p for pid, p in self.state.players.items() if pid not in gone or pid == player.player_id}
         others = rank_race.rivals(pool, player.player_id, term)
         return others, [{1: p.player_id} for p in others], rank_race.rival_storages(others, keys)

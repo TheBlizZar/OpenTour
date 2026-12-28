@@ -35,23 +35,36 @@ def cup_rotation(season: list) -> list[int]:
     pivot = cups.index(last) + 1 if last in cups else 0
     return cups[pivot:] + cups[:pivot]
 
-def schedule(season: list, until: int) -> list[dict]:
+def known_cups(path: Path, now: int) -> dict[str, int]:
+    try:
+        terms = json.loads(path.read_text(encoding="utf-8"))["terms"]
+        return {t["key"]: t["cup"] for t in terms if t["opened"] <= now}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+def schedule(season: list, until: int, known: dict[str, int] | None = None, cup: int | None = None,
+             enabled: bool = True) -> list[dict]:
     start, cups = first_opening(season[S_TERMS]), cup_rotation(season)
+    known = known or {}
+    fixed = [cup] if cup in cups else cups
     out = []
     for n in range(max(0, (until - start) // WEEK + 1)):
         opened = start + n * WEEK
         key = dt.datetime.fromtimestamp(opened, R.UTC).strftime("%Y%m%d")
+        if not enabled and key not in known:
+            continue
+        kept = known.get(key)
         out.append({"id": int(key), "key": key, "opened": opened, "closed": opened + WEEK - 1,
-                    "cup": cups[n % len(cups)]})
+                    "cup": kept if kept in cups else fixed[n % len(fixed)]})
     return out
 
-def build(tree, now: int) -> tuple[list[dict], dict]:
+def build(tree, now: int, **options) -> tuple[list[dict], dict]:
     season = R.season_row(tree)
     official = season[S_TERMS]
     template = max(official, key=lambda t: t[T_OPEN])
-    added = schedule(season, now + WEEK)
+    added = schedule(season, now + WEEK, **options)
     rows = [list(t) for t in official]
-    for row in rows if added else ():
+    for row in rows:
         row[T_CLOSE] = official_close(row[T_CLOSE])
     for term in added:
         row = list(template)
@@ -78,7 +91,7 @@ def build(tree, now: int) -> tuple[list[dict], dict]:
 def apply(node, added: list[dict]) -> list[dict]:
     rows = R.season_node(node)[S_TERMS]
     template = max(rows.items, key=lambda t: t[T_OPEN].value)
-    for row in rows.items if added else ():
+    for row in rows.items:
         if official_close(row[T_CLOSE].value) != row[T_CLOSE].value:
             row[T_CLOSE].set(official_close(row[T_CLOSE].value))
     new = []

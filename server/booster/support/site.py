@@ -12,6 +12,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
+from booster.core import settings
 from booster.support import news, texts
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +79,10 @@ def handle(method: str, path: str, query: str = "", raw: bytes = b"", accept_lan
     if page.endswith("index.html"):
         page = page[:-len("index.html")].strip("/")
     params = dict(parse_qsl(query, keep_blank_values=True))
-    reply = _html(_page(method.upper(), locale, page, params, raw, cookie))
+    content = _page(method.upper(), locale, page, params, raw, cookie)
+    if not (page.startswith("public_announcements") and news.STORE.customised):
+        content = texts.named(content, _e(settings.get("server.name")))
+    reply = _html(content)
     found = _PLAYER.match(params.get("PlayerID") or "")
     seen = found.group(1) if found else None
     if seen and players is not None and seen in players and os.environ.get("INTERNAL_API_TOKEN"):
@@ -95,7 +99,9 @@ def _page(method: str, locale: str, page: str, params: dict[str, str], raw: byte
     if page in ("zendesk_faqs", "faq") or page.startswith("zendesk_faqs/"):
         return _article(locale, L["faq"], texts.page(lang, "faq", locale))
     if page in ("inquiries", "inquiries/new"):
-        return _article(locale, L["contact"], texts.page(lang, "contact", locale))
+        mine = "<br>".join(_e(line) for line in settings.get("server.contact").split("\n"))
+        return _article(locale, L["contact"], (f'<p class="text">{mine}</p><br>' if mine else "")
+                        + texts.page(lang, "contact", locale))
     if page == "about_opentour":
         return _article(locale, L["about_opentour"], texts.page(lang, "about_opentour", locale))
     if page == "terms_of_service":

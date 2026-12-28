@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache
 
+from booster.core.files import reloading
 from booster.game import economy
 from booster.game.config import CONFIG_DIR
 from booster.game.economy import zz
@@ -17,7 +17,7 @@ COST_COIN, COST_VC = 0, 1
 ITEM, TREASURE, CURRENCY, TREASURE_TICKET = 1, 2, 3, 5
 NO_MESSAGE = "no_message"
 
-@lru_cache(maxsize=1)
+@reloading(CATALOG)
 def _catalog() -> dict[str, dict]:
     if not CATALOG.is_file():
         return {}
