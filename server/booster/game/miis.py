@@ -12,6 +12,8 @@ F_KEY, F_PLAYER, F_SEARCH, F_THUMB, F_THUMB_URL, F_DATA, F_DATA_URL, F_CREATED =
 
 CODE_DIGITS = 16
 MAX_ATTEMPTS = 64
+MAX_MIIS = 100
+MAX_MII_BYTES = 128 << 10
 _CODE = re.compile(r"[0-9]{%d}" % CODE_DIGITS)
 
 SAVE_MII_LIST = 413
@@ -89,7 +91,12 @@ def create(player, body: bytes, state=None) -> bytes:
         if F_CREATED not in used:
             extra.append((F_CREATED, zz(created)))
         full = pb.encode_pairs(sorted(pairs + extra, key=lambda p: p[0]))
-        player.miis[key] = {"entry": full.hex(), "request": entry.hex(), "created": created}
+        if len(full) > MAX_MII_BYTES:
+            print(f"    [mii] non gardé, trop gros : {len(full)} o")
+            continue
+        if key not in player.miis and len(player.miis) >= MAX_MIIS:
+            del player.miis[min(player.miis, key=lambda k: player.miis[k].get("created", 0))]
+        player.miis[key] = {"entry": full.hex(), "created": created}
         out.append(pb.Raw(full))
     return pb.encode({1: out})
 

@@ -13,6 +13,10 @@ from sks import pb
 
 _SAFE = re.compile(r"^[A-Za-z0-9_\-]+$")
 _BASE = re.compile(r"_\d+_\d+$")
+_COURSE = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_\d{1,4}_\d{1,4}$")
+MAX_GHOST_BYTES = 512 << 10
+MAX_GHOSTS = 2000
+MIN_FREE_BYTES = 1 << 30
 
 def base_of(course: str) -> str:
     return _BASE.sub("", course)
@@ -32,13 +36,31 @@ class GhostStore:
 
     def _remember(self, ghost_id: str, player_id: str, course: str, meta_hex: str) -> None:
         with self._lock:
-            for gid in [g for g, e in self.index.items() if e["player"] == player_id and e["course"] == course]:
-                self.index.pop(gid, None)
+            self.index.pop(ghost_id, None)
+            mine = [g for g, e in self.index.items() if e["player"] == player_id]
+            gone = [g for g in mine if self.index[g]["course"] == course]
+            kept = [g for g in mine if self.index[g]["course"] != course]
+            gone += kept[:max(0, len(kept) + 1 - MAX_GHOSTS)]
+            files = [self._path(player_id, self.index.pop(g)["course"], g) for g in gone]
             self.index[ghost_id] = {"player": player_id, "course": course, "meta": meta_hex}
             self.dir.mkdir(parents=True, exist_ok=True)
             tmp = self.index_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.index), encoding="utf-8")
             tmp.replace(self.index_path)
+        for path in files:
+            path.unlink(missing_ok=True)
+
+    def _path(self, player_id: str, course: str, ghost_id: str) -> Path:
+        return self.dir / player_id / course / f"{ghost_id}.bin"
+
+    def _refusal(self, player_id: str, course: str, data: bytes) -> str:
+        if not (_COURSE.match(course) and _SAFE.match(player_id)):
+            return "course inconnue"
+        if len(data) > MAX_GHOST_BYTES:
+            return "trop gros"
+        if shutil.disk_usage(self.dir if self.dir.is_dir() else self.dir.parent).free < MIN_FREE_BYTES:
+            return "disque presque plein"
+        return ""
 
     def put(self, player_id: str, entry: bytes) -> bytes:
         pairs = pb.decode_pairs(entry)
@@ -46,8 +68,11 @@ class GhostStore:
         data = next((v.data for f, v in pairs if f == 10 and isinstance(v, pb.Raw)), b"")
         meta = [(f, v) for f, v in pairs if 3 <= f <= 9]
         ghost_id = hashlib.sha384(f"{player_id}:{course}".encode() + data).hexdigest()
-        if _SAFE.match(course) and _SAFE.match(player_id):
-            path = self.dir / player_id / course / f"{ghost_id}.bin"
+        refused = self._refusal(player_id, course, data)
+        if refused:
+            print(f"    [ghost] non gardé ({refused}) : {course[:64]!r}, {len(data)} o")
+        else:
+            path = self._path(player_id, course, ghost_id)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             self._remember(ghost_id, player_id, course, pb.encode_pairs(meta).hex())

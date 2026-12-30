@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
@@ -18,6 +19,8 @@ from booster.support import news, texts
 ROOT = Path(__file__).resolve().parents[2]
 NEWS_DIR = Path(__file__).resolve().parent / "news"
 OPINIONS = ROOT / "data" / "opinions.jsonl"
+MAX_OPINIONS = 5 << 20
+_OPINIONS_LOCK = threading.Lock()
 GAME_AGENT = "unity-webview"
 COOKIE = "opentour_player"
 
@@ -246,13 +249,18 @@ def _opinion_save(locale: str, lang: str, raw: bytes, cookie: str) -> str:
     kind = form.get("opinion[opinion_type_key]", "")
     content = form.get("opinion[content]", "").strip()[:1000]
     L = texts.LABELS[lang]
-    if not kind or not content:
+    if kind not in dict(texts.OPINION_TYPES[lang]) or not content:
         return _article(locale, L["feedback"], f'<p class="text">{texts.notice(lang, "opinion_invalid")}</p><br>'
                                                f'<p class="text">{_a(locale, "opinions/new", L["feedback"])}</p>')
-    OPINIONS.parent.mkdir(parents=True, exist_ok=True)
-    with OPINIONS.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"at": int(time.time()), "locale": locale, "type": kind, "content": content,
-                             "player_id": player_from_cookie(cookie)}, ensure_ascii=False) + "\n")
+    line = json.dumps({"at": int(time.time()), "locale": locale, "type": kind, "content": content,
+                       "player_id": player_from_cookie(cookie)}, ensure_ascii=False) + "\n"
+    with _OPINIONS_LOCK:
+        OPINIONS.parent.mkdir(parents=True, exist_ok=True)
+        if OPINIONS.is_file() and OPINIONS.stat().st_size > MAX_OPINIONS:
+            newest = OPINIONS.read_bytes()[-MAX_OPINIONS // 2:]
+            OPINIONS.write_bytes(newest[newest.find(b"\n") + 1:])
+        with OPINIONS.open("a", encoding="utf-8", errors="replace", newline="\n") as fh:
+            fh.write(line)
     print(f"    [support] avis gardé dans {OPINIONS.name} ({kind}, {len(content)} caractères)")
     return _doc(locale, L["feedback"], f'<section class="page-opinions-form-complete"><div class="opinions-form-title">'
                                        f'<p class="section-title">{_e(L["thanks"])}</p>'
