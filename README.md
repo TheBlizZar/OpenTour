@@ -37,6 +37,8 @@ Set `OPENTOUR_PANEL_PASSWORD` in `.env` (12 characters or more), then open `/pan
 
 "Publish every day" changes the shop, challenges and events daily. Without the panel, run `python tools/rotate.py` every day at 06:01 UTC.
 
+Players sign in with a username and a password. For a forgotten password, or a username made before passwords existed, open the player in the panel and use "Set password".
+
 ## Extras
 
 - Ghosts: unzip `ghost_pool.zip` from the releases in `server/data/`.

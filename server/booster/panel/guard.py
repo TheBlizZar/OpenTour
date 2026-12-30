@@ -9,13 +9,14 @@ import time
 from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 
+from booster.core.tries import Tries
+
 ENV = "OPENTOUR_PANEL_PASSWORD"
 COOKIE = "opentour_panel"
 MIN_LENGTH = 12
 SESSION_S = 12 * 3600
 IDLE_S = 2 * 3600
-WINDOW_S = 15 * 60
-PER_ADDRESS, OVERALL = 5, 40
+PER_ADDRESS, SLOW_AFTER = 5, 40
 MAX_SESSIONS = 32
 
 def _digest(value: str) -> bytes:
@@ -36,29 +37,20 @@ class Guard:
         self.too_short = 0 < len(password) < MIN_LENGTH
         self._expected = _digest(password) if len(password) >= MIN_LENGTH else None
         self._sessions: dict[bytes, PanelSession] = {}
-        self._failures: list[tuple[float, str]] = []
+        self._tries = Tries(PER_ADDRESS, SLOW_AFTER)
         self._lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
         return self._expected is not None
 
-    def _blocked(self, address: str, now: float) -> int:
-        self._failures = [(at, who) for at, who in self._failures if now - at < WINDOW_S]
-        mine = [at for at, who in self._failures if who == address]
-        limits = [(mine, PER_ADDRESS), ([at for at, _who in self._failures], OVERALL)]
-        return max((int(WINDOW_S - (now - found[-count])) + 1 for found, count in limits if len(found) >= count), default=0)
-
     def sign_in(self, password: str, address: str) -> tuple[str | None, int]:
+        wait = self._tries.begin(address)
+        if wait or self._expected is None or not hmac.compare_digest(_digest(password), self._expected):
+            return None, wait
+        self._tries.forgive(address)
         now = time.monotonic()
         with self._lock:
-            wait = self._blocked(address, now)
-            if wait:
-                return None, wait
-            if self._expected is None or not hmac.compare_digest(_digest(password), self._expected):
-                self._failures.append((now, address))
-                return None, 0
-            self._failures = [(at, who) for at, who in self._failures if who != address]
             self._sessions = {k: s for k, s in self._sessions.items() if s.alive(now)}
             while len(self._sessions) >= MAX_SESSIONS:
                 self._sessions.pop(min(self._sessions, key=lambda k: self._sessions[k].used))

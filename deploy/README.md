@@ -23,3 +23,5 @@ stream {
 ```
 
 Run the three services with systemd or similar.
+
+Updating an older setup: remove the `/baas/` and `/support/` blocks from your nginx config, `location /` covers them now.

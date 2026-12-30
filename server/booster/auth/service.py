@@ -227,10 +227,22 @@ class AuthService:
         self.links.claim(account.user_id, account_id)
         return self._login_response(body, account, canonical, None, account_id)
 
-    def handle_link(self, user_id: str, raw_body: str, authorization: str = "") -> tuple[int, dict[str, Any]]:
+    def _caller(self, user_id: str, authorization: str) -> dict[str, Any] | None:
         bearer = authorization[7:] if authorization[:7].lower() == "bearer " else ""
         caller = self.verify_access(bearer.strip())
         if caller is None or self.links.canonical_player(caller["sub"]) != self.links.canonical_player(user_id):
+            return None
+        return caller
+
+    def handle_user(self, user_id: str, authorization: str) -> tuple[int, dict[str, Any]]:
+        caller = self._caller(user_id, authorization)
+        player = self.state.players.get(user_id)
+        if caller is None or player is None:
+            return 401, {"code": 401, "message": "invalid access token"}
+        return 200, self.user_json(user_id, player.created_at, caller.get("bs:did") or user_id)
+
+    def handle_link(self, user_id: str, raw_body: str, authorization: str = "") -> tuple[int, dict[str, Any]]:
+        if self._caller(user_id, authorization) is None:
             return 401, {"code": 401, "message": "invalid access token"}
         head, _, token = raw_body.partition("idToken=")
         idp = ""

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import time
 
-from booster.auth.na_portal import NICK_MAX
+from booster.auth.na_portal import NICK_MAX, PASSWORD_MAX, PASSWORD_MIN
 from booster.core import settings
 from booster.core.state import friend_code
 from booster.game import account_reset, economy
@@ -88,6 +88,7 @@ class Players:
                     "ghosts": sum(e["player"] == player_id for e in self.ghosts.index.values()),
                     "rubies": None if economy.unlimited() else int(player.currencies.get(economy.VC_KEY, 0)),
                     "has_username": self._account(player_id) is not None,
+                    "has_password": self.local.has_password(self._account(player_id)),
                     "ban": {"until": ban.get("until"), "reason": ban.get("reason", "")} if ban else None}
 
     @staticmethod
@@ -127,6 +128,17 @@ class Players:
                 raise Refused(409, "This player has no username")
             if not self.local.rename(account, name):
                 raise Refused(409, "Username already taken")
+        return self.detail(player_id)
+
+    def password(self, player_id: str, body: dict) -> dict:
+        password = body.get("password")
+        if not isinstance(password, str) or not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
+            raise Refused(400, f"{PASSWORD_MIN} to {PASSWORD_MAX} characters")
+        with self.state.lock:
+            self._find(player_id)
+            account = self._account(player_id)
+        if account is None or not self.local.set_password(account, password):
+            raise Refused(409, "This player has no username")
         return self.detail(player_id)
 
     def ban(self, player_id: str, body: dict) -> dict:

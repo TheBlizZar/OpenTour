@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from booster.core import hosts, settings
+from booster.core.tries import address_of
 from booster.game import lotteries
 from booster.panel import bulletin
 from booster.panel.errors import Refused
@@ -29,10 +30,8 @@ SECURITY = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Ref
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
                                        "img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; "
                                        "frame-ancestors 'none'"}
-LOOPBACK = ("127.0.0.1", "::1")
-_ADDRESS = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
 _PLAYER = re.compile(r"^players/(?P<id>[0-9a-f]{16})(?:/(?P<action>[a-z_]{1,16}))?$")
-PLAYER_ACTIONS = {"rename": "rename", "username": "username", "ban": "ban", "unban": "unban", "gift": "gift",
+PLAYER_ACTIONS = {"rename": "rename", "username": "username", "password": "password", "ban": "ban", "unban": "unban", "gift": "gift",
                   "sign_out": "sign_out", "rubies": "rubies", "reset": "reset", "delete": "delete"}
 
 class Panel:
@@ -94,12 +93,6 @@ class Panel:
         return 200, {"Content-Type": found[1], **cache}, (STATIC / found[0]).read_bytes()
 
     @staticmethod
-    def _address(http) -> str:
-        peer = http.client_address[0]
-        told = http.headers.get("X-Real-IP", "").strip()
-        return told if peer in LOOPBACK and _ADDRESS.match(told) else peer
-
-    @staticmethod
     def _body(http) -> dict:
         if http.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
             raise Refused(415, "JSON expected")
@@ -156,7 +149,7 @@ class Panel:
 
     def _sign_in(self, http, secure: bool) -> tuple[int, dict, object]:
         password = self._body(http).get("password")
-        token, wait = self.guard.sign_in(password if isinstance(password, str) else "", self._address(http))
+        token, wait = self.guard.sign_in(password if isinstance(password, str) else "", address_of(http))
         if token is None:
             if wait:
                 raise Refused(429, f"Too many attempts, {-(-wait // 60)} min", "password", {"Retry-After": str(wait)})

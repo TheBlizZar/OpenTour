@@ -24,7 +24,6 @@ _ROUTES: list[tuple[str, re.Pattern[str], str]] = [
     ("POST", re.compile(r"^/audit/v1/profanity_inspect$"), "profanity"),
     ("GET", re.compile(rf"^/notification/v1/push_channels/{_USER_ID}/[0-9a-f]+$"), "push_channel"),
     ("PUT", re.compile(rf"^/notification/v1/push_channels/{_USER_ID}/[0-9a-f]+$"), "accepted"),
-    ("GET", re.compile(rf"^/core/v1/users/{_USER_ID}$"), "baas_user"),
 ]
 
 class BaasWeb:
@@ -68,13 +67,6 @@ class BaasWeb:
 
     def push_channel(self, m: re.Match, body: Any) -> Any:
         return {"deviceToken": "", "deviceAttributes": {}, "updatedAt": int(time.time())}
-
-    def baas_user(self, m: re.Match, body: Any) -> Any:
-        user_id = m.group("user")
-        player = self.auth.state.players.get(user_id)
-        created = player.created_at if player else int(time.time())
-        device = self.auth.state.device_of_user(user_id) or user_id
-        return self.auth.user_json(user_id, created, device)
 
     def handle(self, method: str, path: str, body: Any, headers=None) -> tuple[bool, Any]:
         for verb, pattern, attr in _ROUTES:

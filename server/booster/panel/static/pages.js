@@ -258,6 +258,7 @@ const person = async (store, id) => {
   const redo = (done) => { if (done) store.redraw(); };
   const shown = p.nickname || p.username || p.id;
   const rename = (title, name, value) => { let next = value; return async () => redo(await ask(title, field(title, text(value, title, (v) => { next = v; }, { maxlength: "10" })), "Save", () => act(name, { [name === "rename" ? "nickname" : name]: next }))); };
+  const password = async () => { let next = ""; redo(await ask(`Password for ${shown}`, field("New password", text("", "New password", (v) => { next = v; }, { maxlength: "128", minlength: "8" })), "Save", () => act("password", { password: next }))); };
   const erase = (title, warning, name) => async () => { if (await ask(title, h("p", {}, warning), title.split(" ")[0], () => act(name, { confirm: id }), "danger")) location.hash = "#players"; };
   const ban = async () => {
     const order = { days: null, reason: "" };
@@ -266,7 +267,7 @@ const person = async (store, id) => {
   };
   const gift = async () => { const [form, send] = giftForm(store, (g) => act("gift", g)); redo(await ask(`Gift for ${shown}`, form, "Send", send)); };
   const rubies = async () => { let n = p.rubies; redo(await ask("Rubies", field("Rubies", amount(n, "Rubies", (v) => { n = v; }, { low: 0, high: 99999 })), "Save", () => act("rubies", { amount: n }))); };
-  const facts = [["Nickname", p.nickname || "None"], ["Username", p.username || "None"], ["Friend code", p.friend_code.replace(/(\d{4})(?=\d)/g, "$1 ")], ["Player ID", p.id],
+  const facts = [["Nickname", p.nickname || "None"], ["Username", p.username || "None"], ...(p.has_username ? [["Password", p.has_password ? "Set" : "None, can't sign in on a new phone"]] : []), ["Friend code", p.friend_code.replace(/(\d{4})(?=\d)/g, "$1 ")], ["Player ID", p.id],
     ["Joined", when(p.created)], ["Last seen", p.seen ? when(p.seen) : "Unknown"], ["Rubies", p.rubies === null ? "Unlimited" : number(p.rubies)], ["Gift box", number(p.gift_box)],
     ["Friends", number(p.friends)], ["Miis", number(p.miis)], ["Ghosts", number(p.ghosts)]];
   return [
@@ -277,6 +278,7 @@ const person = async (store, id) => {
       h("div", { class: "buttons" }, button("Send a gift", gift, "primary"),
         p.nickname ? button("Change nickname", rename("Nickname", "rename", p.nickname)) : null,
         p.has_username ? button("Change username", rename("Username", "username", p.username)) : null,
+        p.has_username ? button("Set password", password) : null,
         p.rubies === null ? null : button("Set rubies", rubies),
         button("Sign out", async () => redo(await ask(`Sign out ${shown}?`, null, "Sign out", () => act("sign_out")))),
         p.ban ? button("Unban", async () => redo(await ask(`Unban ${shown}?`, null, "Unban", () => act("unban")))) : button("Ban", ban, "danger"),
