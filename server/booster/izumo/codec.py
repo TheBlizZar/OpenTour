@@ -32,7 +32,7 @@ def parse_hello(raw: bytes) -> Hello:
 def decode_varint(buf: bytes | bytearray, pos: int = 0) -> tuple[int, int]:
     val = 0
     shift = 0
-    while pos < len(buf):
+    while pos < len(buf) and shift <= 63:
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift

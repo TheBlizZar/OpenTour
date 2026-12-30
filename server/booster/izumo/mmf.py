@@ -84,6 +84,8 @@ class Reader:
         while True:
             if self.pos >= len(self.data):
                 raise ValueError("varint tronqué")
+            if shift > 63:
+                raise ValueError("varint trop long")
             b = self.data[self.pos]
             self.pos += 1
             v |= (b & 0x7F) << shift

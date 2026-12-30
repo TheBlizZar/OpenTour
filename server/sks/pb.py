@@ -66,6 +66,8 @@ def encode(tree: dict[int, Any]) -> bytes:
 def read_varint(data: bytes, pos: int) -> tuple[int, int]:
     val = shift = 0
     while pos < len(data):
+        if shift > 63:
+            raise ValueError("varint trop long")
         b = data[pos]
         pos += 1
         val |= (b & 0x7F) << shift
