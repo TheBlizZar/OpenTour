@@ -125,13 +125,13 @@ UDP_PORT = 11401
 
 async def handle(raw_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     host, port = writer.get_extra_info("peername")[:2]
-    peer = f"{ip_label(host)}:{port}"
+    peer, ip = f"{ip_label(host)}:{port}", host
     reader = Buffered(raw_reader)
     try:
         if await asyncio.wait_for(reader.peek(6), timeout=30) == b"PROXY ":
             fields = (await reader.readuntil(CRLF)).decode("latin-1").split()
             if len(fields) >= 5:
-                peer = f"{ip_label(fields[2])}:{fields[4]}"
+                peer, ip = f"{ip_label(fields[2])}:{fields[4]}", fields[2]
             log(peer, "(via nginx, PROXY protocol)")
     except Exception as exc:
         log(peer, f"erreur PROXY ({type(exc).__name__})")
@@ -181,7 +181,7 @@ async def handle(raw_reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
 
     client = LOBBY.attach(sid, hello[16:24], peer, send, ctx)
     if LOBBY.station is not None:
-        LOBBY.station.prepare(sid, hello[24:36])
+        LOBBY.station.prepare(sid, hello[24:36], ip)
     try:
         writer.write(resp)
         await writer.drain()

@@ -156,6 +156,17 @@ def rocca_encrypt(key: bytes, nonce: bytes, msg: bytes) -> tuple[bytes, bytes]:
 def rocca_decrypt(key: bytes, nonce: bytes, ct: bytes) -> tuple[bytes, bytes]:
     return _rocca(key, nonce, ct, decrypt=True)
 
+def rocca_head(key: bytes, nonce: bytes, ct: bytes) -> bytes:
+    k0, k1 = _words(key[:16]), _words(key[16:32])
+    n = _words(nonce)
+    st = (k1, n, _Z0, _Z1, _xor(n, k1), _ZERO, k0, _ZERO)
+    for _ in range(20):
+        st = _update(st, _Z0, _Z1)
+    z = _aes_round(st[1], st[5]) + _aes_round(_xor(st[0], st[4]), st[2])
+    head = ct[:32]
+    blk = _msg32.unpack(head + bytes(32 - len(head)))
+    return _msg32.pack(*(a ^ b for a, b in zip(blk, z)))[:len(head)]
+
 def _nbytes(v: int) -> int:
     return (v.bit_length() + 7) // 8
 
