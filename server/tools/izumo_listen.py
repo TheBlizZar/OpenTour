@@ -14,15 +14,20 @@ if str(SERVER) not in sys.path:
 
 from booster.game.izumo_keys import IzumoKeyStore
 from booster.izumo import mmf
+from booster.izumo.budget import Budget
 from booster.izumo.codec import HELLO_LEN, EndOfStream, parse_hello, read_mql_frame
 from booster.izumo.crypto import IzumoCrypt, now_us, unpack_payload
 from booster.izumo.lobby import Lobby
 from booster.izumo.mql import MqlSession
 from booster.izumo.station import Station
 
-KEYS = SERVER / "data" / "izumo_keys.json"
+KEYS = IzumoKeyStore(SERVER / "data" / "izumo_keys.json")
 SHOW_IP = False
 CRLF = b"\r\n"
+MAX_PROXY_LINE = 107
+FRAME_RATE, FRAME_BURST = 300.0, 1500.0
+MAX_PENDING = 4 << 20
+MAX_IP_LABELS = 20_000
 
 _IP_LABELS: dict[str, str] = {}
 _IP_KEEP = {"127.0.0.1", "0.0.0.0", "::1", "-", ""}
@@ -33,6 +38,8 @@ def ip_label(ip: str) -> str:
         return ip
     label = _IP_LABELS.get(ip)
     if label is None:
+        if len(_IP_LABELS) >= MAX_IP_LABELS:
+            _IP_LABELS.clear()
         n, letters = len(_IP_LABELS), ""
         while n >= 0:
             letters = chr(ord("A") + n % 26) + letters
@@ -57,8 +64,10 @@ class Buffered:
             raise asyncio.IncompleteReadError(bytes(self.buf), need)
         self.buf += chunk
 
-    async def readuntil(self, sep: bytes) -> bytes:
-        while sep not in self.buf:
+    async def readuntil(self, sep: bytes, limit: int) -> bytes:
+        while sep not in self.buf[:limit]:
+            if len(self.buf) >= limit:
+                raise ValueError("ligne trop longue")
             await self._fill(None)
         i = self.buf.index(sep) + len(sep)
         out, self.buf = bytes(self.buf[:i]), self.buf[i:]
@@ -75,20 +84,13 @@ class Buffered:
             await self._fill(n)
         return bytes(self.buf[:n])
 
-    async def read(self, n: int = 4096) -> bytes:
-        if self.buf:
-            chunk = bytes(self.buf[:n])
-            self.buf = self.buf[n:]
-            return chunk
-        return await self.reader.read(n)
-
 def crypto_for(peer: str, hello_raw: bytes) -> IzumoCrypt | None:
     try:
         hello = parse_hello(hello_raw)
     except ValueError as exc:
         log(peer, f"hello illisible : {exc}")
         return None
-    key = IzumoKeyStore(KEYS).lookup(hello.public, hello.player_id)
+    key = KEYS.lookup(hello.public, hello.player_id)
     if key is None:
         log(peer, f"clé inconnue (partie publique {hello.public.hex()}, joueur {hello.player_id}) : "
                   "trames non déchiffrées")
@@ -129,7 +131,7 @@ async def handle(raw_reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
     reader = Buffered(raw_reader)
     try:
         if await asyncio.wait_for(reader.peek(6), timeout=30) == b"PROXY ":
-            fields = (await reader.readuntil(CRLF)).decode("latin-1").split()
+            fields = (await asyncio.wait_for(reader.readuntil(CRLF, MAX_PROXY_LINE), timeout=5)).decode("latin-1").split()
             if len(fields) >= 5:
                 peer, ip = f"{ip_label(fields[2])}:{fields[4]}", fields[2]
             log(peer, "(via nginx, PROXY protocol)")
@@ -139,21 +141,9 @@ async def handle(raw_reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
         return
 
     try:
-        prefix = await asyncio.wait_for(reader.peek(4), timeout=30)
+        hello = await asyncio.wait_for(reader.readexactly(HELLO_LEN), timeout=30)
     except Exception as exc:
-        log(peer, f"connexion fermée avant données ({type(exc).__name__})")
-        writer.close()
-        return
-
-    if prefix[:4] != b"\x06\x00\x00\x00" and prefix[:1] in (b"G", b"P", b"H"):
-        log(peer, f"pas une session MQL ({prefix.hex()}) : connexion fermée")
-        writer.close()
-        return
-    try:
-        hello = await asyncio.wait_for(reader.readexactly(HELLO_LEN), timeout=10)
-    except Exception as exc:
-        raw = await reader.read(4096)
-        log(peer, f"erreur lecture hello ({type(exc).__name__}), {len(raw)} octets : {raw.hex()}")
+        log(peer, f"pas de hello ({type(exc).__name__}), {len(reader.buf)} octets : {reader.buf[:HELLO_LEN].hex()}")
         writer.close()
         return
     version, flags = struct.unpack_from("<II", hello, 0)
@@ -176,17 +166,26 @@ async def handle(raw_reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
     sid = struct.unpack_from("<Q", hello, 8)[0]
 
     def send(rname: str, **fields) -> None:
+        if writer.transport.get_write_buffer_size() > MAX_PENDING:
+            log(peer, "ne lit plus ce qu'on lui envoie : connexion coupée")
+            writer.transport.abort()
+            return
         writer.write(sess.data_frame(mmf.encode(rname, sid, **fields)))
         log(peer, f"   -> {rname} {brief(fields)} (seq={(sess.tx_seq - 1) & 0xFF} ack={sess.rx_next})")
 
     client = LOBBY.attach(sid, hello[16:24], peer, send, ctx)
+    client.real_friends = lambda: KEYS.friends(hello[24:36], uid)
     if LOBBY.station is not None:
         LOBBY.station.prepare(sid, hello[24:36], ip)
     try:
         writer.write(resp)
         await writer.drain()
         log(peer, f"-> ACK hello envoyé ({len(resp)} octets: {token_str}), état connecté !")
+        flow = Budget(FRAME_RATE, FRAME_BURST)
         while True:
+            while not flow.open(time.monotonic()):
+                await asyncio.sleep(0.05)
+            flow.spend(1)
             seq, ack, channel, payload, raw_frame = await asyncio.wait_for(
                 read_mql_frame(reader), timeout=120
             )
@@ -238,14 +237,14 @@ async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18401)
-    ap.add_argument("--keys", type=Path, default=KEYS, help="magasin des client_key délivrées")
+    ap.add_argument("--keys", type=Path, default=KEYS.path, help="magasin des client_key délivrées")
     ap.add_argument("--room-address", default="realtime.example.com,11401",
                     help="serveur de salle annoncé dans sc_matchmake (« hôte,port ») : nous-mêmes")
     ap.add_argument("--udp-port", type=int, default=UDP_PORT, help="écoute UDP de la station (0 = aucune)")
     ap.add_argument("--show-ip", action="store_true",
                     help="adresses IP réelles dans le journal (par défaut : IP-A, IP-B…)")
     args = ap.parse_args()
-    KEYS, SHOW_IP = args.keys, args.show_ip
+    KEYS, SHOW_IP = IzumoKeyStore(args.keys), args.show_ip
     LOBBY.room_address = args.room_address
     if args.udp_port:
         station = Station(KEYS, log, handler=LOBBY.on_station_message)
@@ -253,7 +252,7 @@ async def main() -> None:
         await asyncio.get_running_loop().create_datagram_endpoint(lambda: station, local_addr=("0.0.0.0", args.udp_port))
         log("-", f"station UDP sur 0.0.0.0:{args.udp_port} ; serveur de salle annoncé « {args.room_address} »")
     server = await asyncio.start_server(handle, host=args.host, port=args.port)
-    log("-", f"écoute sur {args.host}:{args.port}, clés {KEYS}")
+    log("-", f"écoute sur {args.host}:{args.port}, clés {KEYS.path}")
     async with server:
         await server.serve_forever()
 

@@ -17,6 +17,10 @@ CAS_LEN = 32
 MII_SUITS_REPAIRED = "mii_suits_own_mii"
 SYSTEM_CHECK_KEY = 67
 TUTORIAL_TREASURE_2_SAVED = 3
+MAX_STORAGE_KEYS = 512
+MAX_STORAGE_KEY = 1024
+MAX_STORAGE_VALUE = 1 << 20
+MAX_STORAGE_TOTAL = 2 << 20
 
 def now() -> int:
     return int(time.time())
@@ -107,8 +111,15 @@ class Player:
                 pass
         return value
 
-    def put_storage(self, key: str, value: bytes) -> None:
+    def put_storage(self, key: str, value: bytes) -> bool:
+        others = sum(len(k) + len(v) // 2 for k, v in self.storages.items() if k != key)
+        if (len(key) > MAX_STORAGE_KEY or len(value) > MAX_STORAGE_VALUE
+                or (key not in self.storages and len(self.storages) >= MAX_STORAGE_KEYS)
+                or others + len(key) + len(value) > MAX_STORAGE_TOTAL):
+            print(f"    [storages] non gardé, trop gros : {key[:64]!r}, {len(value)} o")
+            return False
         self.storages[key] = value.hex()
+        return True
 
     def delete_storage(self, key: str) -> bool:
         return self.storages.pop(key, None) is not None

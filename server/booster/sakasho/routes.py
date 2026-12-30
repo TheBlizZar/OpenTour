@@ -8,7 +8,7 @@ import struct
 import time
 
 from booster.core import hosts, settings
-from booster.core.state import Player, State, cas_of
+from booster.core.state import MAX_STORAGE_KEYS, Player, State, cas_of
 from booster.game import (account_reset, economy, event_race, festival, friend_coins, friends, grants, login_bonus,
                           lotteries, masters, miis, rank_race, shop)
 from booster.game.economy import now, zz
@@ -19,6 +19,8 @@ from sks.gateway import PLAYER_BANNED, PLAYER_DEACTIVATED, SESSION_OVERWRITTEN, 
 KINDEX_EPOCH_HOURS = 80452
 ROOM_TOKEN_KEY = "PvPRoomToken"
 ROOM_TOKEN_TTL_S = 24 * 3600
+MAX_LISTED_PLAYERS = 200
+MAX_LISTED_BYTES = 8 << 20
 PURCHASE_ILLEGAL_ARGUMENT, PURCHASE_INSUFFICIENT_VC, PURCHASE_RESOURCE_NOT_FOUND = 1, 11, 12
 _EMPTY_PAGE = {2: b"", 3: b"", 4: 0, 5: b""}
 _JWT_SUB = re.compile(r'"sub"\s*:\s*"([^"]+)"')
@@ -81,8 +83,8 @@ class Routes:
         return ""
 
     def _store(self, player: Player, key: str, value: bytes) -> None:
-        player.put_storage(key, value)
-        festival.join_from_save(player, key, value, now())
+        if player.put_storage(key, value):
+            festival.join_from_save(player, key, value, now())
 
     def _save_entries(self, player: Player, entries: list[bytes]) -> list[str]:
         written = []
@@ -100,7 +102,7 @@ class Routes:
 
     @staticmethod
     def _acks(player: Player, keys: list[str]) -> list[dict]:
-        return [{2: k, 4: cas_of(player.get_storage(k))} for k in keys]
+        return [{2: k, 4: cas_of(player.get_storage(k) or b"")} for k in keys]
 
     def session(self, req: Request) -> bytes:
         id_token = pb.decode(req.body).get(1)
@@ -175,13 +177,18 @@ class Routes:
     def storages_read(self, req: Request) -> bytes:
         me = self._player(req)
         wants_value = _wants(req.query.get("storage_fields", "*"), "Value")
-        ids = _strings(req.body, 1)
+        ids = list(dict.fromkeys(_strings(req.body, 1)))
         keys = _strings(req.body, 2) + [k for k in req.query.get("storage_keys", "").split(",") if k]
+        keys = list(dict.fromkeys(keys))[:MAX_STORAGE_KEYS]
         if not ids and not keys:
             ids = ["@me"]
-        out = []
+        others = set([pid for pid in ids if not _is_me(pid, me)][:MAX_LISTED_PLAYERS])
+        out, room = [], MAX_LISTED_BYTES
         for pid in ids:
-            if _is_me(pid, me):
+            own = _is_me(pid, me)
+            if not own and pid not in others:
+                continue
+            if own:
                 owner, wanted = me.player_id, keys or me.storage_keys()
                 lookup = lambda key: me.get_storage(key, served=wants_value)
             else:
@@ -192,6 +199,10 @@ class Routes:
                 value = lookup(key)
                 if value is None:
                     continue
+                if wants_value and not own:
+                    room -= len(value)
+                    if room < 0:
+                        break
                 entry: dict[int, object] = {1: owner, 2: key, 4: cas_of(value)}
                 if wants_value:
                     entry[3] = value
@@ -238,8 +249,13 @@ class Routes:
         kindex = int(time.time() // 3600) - KINDEX_EPOCH_HOURS
         key = secrets.token_bytes(36) + kindex.to_bytes(4, "little") + b"\x00" + secrets.token_bytes(3)
         if self.izumo_keys is not None:
-            self.izumo_keys.issue(player.player_id, key, req.session_token)
+            self.izumo_keys.issue(player.player_id, key, sorted(player.friends))
         return pb.encode({1: key.hex()})
+
+    def _share_friends(self, me: Player, other_id: str) -> None:
+        other = self.state.players.get(other_id)
+        if self.izumo_keys is not None and other is not None:
+            self.izumo_keys.share_friends({p.player_id: sorted(p.friends) for p in (me, other)})
 
     def virtual_currencies(self, req: Request) -> bytes:
         return pb.encode({1: economy.balance_message(self._player(req)), 2: 0, 3: 0})
@@ -678,6 +694,8 @@ class Routes:
         except friends.FriendError as err:
             raise _friend_error(err) from None
         self.state.save()
+        if outcome == "friends":
+            self._share_friends(me, to_id)
         if self.trace:
             print(f"    [friends] {me.player_id} -> {to_id} : {outcome}")
         return pb.encode({4: record, 5: True} if outcome == "friends" else {3: record})
@@ -716,8 +734,10 @@ class Routes:
 
     def friend_delete(self, req: Request) -> bytes:
         me = self._player(req)
-        if friends.remove(self.state, me, req.path.rsplit("/", 1)[-1]):
+        friend_id = req.path.rsplit("/", 1)[-1]
+        if friends.remove(self.state, me, friend_id):
             self.state.save()
+            self._share_friends(me, friend_id)
         return b""
 
     def season_summaries(self, req: Request) -> bytes:

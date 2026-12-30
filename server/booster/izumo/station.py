@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
-from booster.game.izumo_keys import KEY_TTL
+from booster.game.izumo_keys import IzumoKeyStore
 from booster.izumo import mmf
+from booster.izumo.budget import Budget
 from booster.izumo.codec import decode_varint, encode_varint
-from booster.izumo.crypto import IzumoCrypt, rocca_head, unpack_payload
+from booster.izumo.crypto import WINDOW_US, IzumoCrypt, now_us, rocca_head, unpack_payload
 
 FRAME = 0x02
 REGISTER = 0x03
@@ -36,6 +34,11 @@ INDEX_S = 0.2
 TRIED_S = 2.0
 MAX_TRIED = 1024
 MAX_IPS = 4
+PLAYER_RATE, PLAYER_BURST = 600.0, 1800.0
+PLAYER_BYTES, PLAYER_BYTES_BURST = 512 * 1024, 1024 * 1024
+REPLAY_US = 10_000_000
+MAX_SEEN = 2048
+PURGE_S = 600.0
 
 @dataclass(frozen=True)
 class Registration:
@@ -60,27 +63,29 @@ def parse_register(data: bytes) -> Registration | None:
                         nonce=bytes(data[21:29]), token=bytes(data[29:69]), sid2=sid2,
                         version=version, frame=bytes(data[pos:]))
 
-class Budget:
-
-    __slots__ = ("rate", "burst", "tokens", "at")
-
-    def __init__(self, rate: float, burst: float):
-        self.rate, self.burst = rate, burst
-        self.tokens, self.at = burst, time.monotonic()
-
-    def open(self, now: float) -> bool:
-        self.tokens = min(self.burst, self.tokens + (now - self.at) * self.rate)
-        self.at = now
-        return self.tokens > 0
-
-    def spend(self, cost: float) -> None:
-        self.tokens -= cost
-
 @dataclass
 class Tried:
     until: float
     pubs: set = field(default_factory=set)
     order: list | None = None
+
+class Replay:
+
+    __slots__ = ("top", "seen", "limit")
+
+    def __init__(self):
+        self.top, self.seen, self.limit = 0, set(), MAX_SEEN
+
+    def accept(self, ts: int, live: bool) -> bool:
+        late = ts <= self.top - REPLAY_US
+        if ts in self.seen or (live and late):
+            return False
+        self.seen.add(ts)
+        self.top = ts if late else max(self.top, ts)
+        if len(self.seen) > self.limit:
+            self.seen = {t for t in self.seen if t > self.top - REPLAY_US}
+            self.limit = max(MAX_SEEN, 2 * len(self.seen))
+        return True
 
 @dataclass
 class Peer:
@@ -95,7 +100,11 @@ class Peer:
     tx: int = 0
     counts: dict = field(default_factory=dict)
     ips: tuple = ()
+    created: float = 0.0
     refused: Budget = field(default_factory=lambda: Budget(REG_RATE, REG_BURST))
+    replay: Replay = field(default_factory=Replay)
+    packets: Budget = field(default_factory=lambda: Budget(PLAYER_RATE, PLAYER_BURST))
+    volume: Budget = field(default_factory=lambda: Budget(PLAYER_BYTES, PLAYER_BYTES_BURST))
 
     def __post_init__(self) -> None:
         self.sid = encode_varint(self.uid)
@@ -109,7 +118,7 @@ class Peer:
 
 class Station(asyncio.DatagramProtocol):
 
-    def __init__(self, keys: Path, log: Callable[[str, str], None],
+    def __init__(self, keys: IzumoKeyStore, log: Callable[[str, str], None],
                  handler: Callable[[int, str, dict], None] | None = None):
         self.keys = keys
         self.log = log
@@ -124,8 +133,6 @@ class Station(asyncio.DatagramProtocol):
         self._far = Budget(FAR_RATE, FAR_BURST)
         self._tried: OrderedDict[tuple[str, int], Tried] = OrderedDict()
         self._index: tuple[float, list[Peer], dict[str, list[Peer]]] | None = None
-        self._keys_sig: tuple[int, int, int] | None = None
-        self._keys_cache: dict[str, dict] = {}
 
     def connection_made(self, transport) -> None:
         self.transport = transport
@@ -162,8 +169,9 @@ class Station(asyncio.DatagramProtocol):
         if reg is None:
             self._note(peer_s, "0x03-ko", f"0x03 mal formé ({len(data)} o)")
             return
-        peer = self._peer(reg.uid, reg.pub, peer_s)
-        if peer is None:
+        current = self.peers.get(reg.uid)
+        peer = self._channel(reg.uid, reg.pub, peer_s)
+        if peer is None or (peer.addr == addr and not self._flow(peer, len(data), peer_s)):
             return
         elsewhere = peer.addr != addr
         if elsewhere and not peer.refused.open(time.monotonic()):
@@ -175,6 +183,10 @@ class Station(asyncio.DatagramProtocol):
                 peer.refused.spend(1)
             self.log(peer_s, f"UDP station 0x03 UID={reg.uid:#x} : trame refusée ({peer.ctx.last_error})")
             return
+        if (elsewhere and not self._flow(peer, len(data), peer_s)) or not self._fresh(peer, reg.frame, peer_s):
+            return
+        if peer is not current:
+            self._install(peer)
         first = not peer.live()
         moved = peer.addr != addr
         peer.sid2 = reg.sid2
@@ -187,15 +199,37 @@ class Station(asyncio.DatagramProtocol):
 
     def _on_frame(self, payload: bytes, addr, peer_s: str) -> None:
         peer = self.peers.get(self.by_addr.get(addr, -1))
+        if peer is not None and not self._flow(peer, len(payload), peer_s):
+            return
         plain = peer.ctx.decrypt(payload, check_time=False) if peer is not None else None
         if plain is None:
             peer, plain = self._identify(payload, addr, peer)
             if peer is None:
                 self._note(peer_s, "0x02-inconnu", f"trame 0x02 ({len(payload)} o) d'un émetteur inconnu : ignorée")
                 return
+            if not self._flow(peer, len(payload), peer_s) or not self._fresh(peer, payload, peer_s):
+                return
             self.log(peer_s, f"UDP station : UID={peer.uid:#x} reconnu à sa clé (nouvel endpoint)")
+        elif not self._fresh(peer, payload, peer_s):
+            return
         self._bind(peer, addr)
         self._dispatch(peer, plain, peer_s)
+
+    def _flow(self, peer: Peer, size: int, peer_s: str) -> bool:
+        now = time.monotonic()
+        if not peer.packets.open(now) or not peer.volume.open(now):
+            self._note(peer_s, f"flux-{peer.uid:#x}", f"UDP station : UID={peer.uid:#x} dépasse son débit : datagrammes ignorés")
+            return False
+        peer.packets.spend(1)
+        peer.volume.spend(size)
+        return True
+
+    def _fresh(self, peer: Peer, payload: bytes, peer_s: str) -> bool:
+        ts = unpack_payload(payload)[1]
+        if abs(ts - now_us()) > WINDOW_US or not peer.replay.accept(ts, peer.live()):
+            self._note(peer_s, f"rejeu-{peer.uid:#x}", f"UDP station : trame rejouée ou hors horloge de UID={peer.uid:#x} : ignorée")
+            return False
+        return True
 
     def _identify(self, payload: bytes, addr, bound: Peer | None = None) -> tuple[Peer | None, bytes | None]:
         parts = unpack_payload(payload)
@@ -296,44 +330,38 @@ class Station(asyncio.DatagramProtocol):
             self._index = None
 
     def _peer(self, uid: int, pub: bytes, peer_s: str) -> Peer | None:
+        peer = self._channel(uid, pub, peer_s)
+        if peer is not None and self.peers.get(uid) is not peer:
+            self._install(peer)
+        return peer
+
+    def _install(self, peer: Peer) -> None:
+        old = self.peers.get(peer.uid)
+        if old is not None and old.addr is not None and self.by_addr.get(old.addr) == peer.uid:
+            del self.by_addr[old.addr]
+        self.peers[peer.uid] = peer
+        self._index = None
+
+    def _channel(self, uid: int, pub: bytes, peer_s: str) -> Peer | None:
         peer = self.peers.get(uid)
         if peer is not None and peer.pub == pub:
             return peer
-        entry = self._key_entry(pub.hex())
-        if entry is None or time.time() - entry.get("created", 0) >= KEY_TTL:
-            self._note(peer_s, f"cle-{pub.hex()}", f"UDP station : clé inconnue ou expirée (pub {pub.hex()}, UID {uid:#x})")
+        entry = self.keys.entry(pub, uid.to_bytes(8, "little").hex())
+        if entry is None:
+            self._note(peer_s, f"cle-{pub.hex()}", f"UDP station : clé inconnue, expirée ou d'un autre joueur (pub {pub.hex()}, UID {uid:#x})")
             return None
-        if entry.get("player") != uid.to_bytes(8, "little").hex():
-            self._note(peer_s, f"uid-{uid:#x}", f"UDP station : clé {pub.hex()} délivrée à un autre joueur que {uid:#x}")
+        if peer is not None and peer.live() and entry["created"] < peer.created:
+            self._note(peer_s, f"vieille-{uid:#x}", f"UDP station : UID {uid:#x} parle avec une clé plus récente que {pub.hex()} : ignoré")
             return None
         try:
             ctx = IzumoCrypt.for_station(bytes.fromhex(entry["key"])[:32], uid, pub, is_server=True)
         except ValueError as exc:
             self.log(peer_s, f"UDP station : dérivation impossible ({exc})")
             return None
-        old = self.peers.get(uid)
-        if old is not None and old.addr is not None:
-            self.by_addr.pop(old.addr, None)
-        peer = self.peers[uid] = Peer(uid, pub, ctx)
-        if old is not None:
-            peer.refused = old.refused
-        self._index = None
-        return peer
-
-    def _key_entry(self, pub_hex: str) -> dict | None:
-        try:
-            st = os.stat(self.keys)
-            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
-            self._keys_sig, self._keys_cache = None, {}
-            return None
-        if sig != self._keys_sig:
-            try:
-                self._keys_cache = json.loads(self.keys.read_text(encoding="utf-8"))
-                self._keys_sig = sig
-            except (OSError, ValueError):
-                pass
-        return self._keys_cache.get(pub_hex)
+        new = Peer(uid, pub, ctx, created=entry["created"])
+        if peer is not None:
+            new.refused, new.packets, new.volume = peer.refused, peer.packets, peer.volume
+        return new
 
     def _named(self, data: bytes) -> bool:
         if data[0] != REGISTER:
@@ -377,6 +405,13 @@ class Station(asyncio.DatagramProtocol):
         peer.addr = None
         self._index = None
         self.log("-", f"UDP station : canal de UID={uid:#x} fermé ({why}), reçus={peer.rx} émis={peer.tx}")
+
+    def purge(self, now: float) -> None:
+        for uid in [uid for uid, p in self.peers.items() if now - max(p.last_rx, p.seen) > PURGE_S]:
+            peer = self.peers.pop(uid)
+            if peer.addr is not None and self.by_addr.get(peer.addr) == uid:
+                del self.by_addr[peer.addr]
+            self._index = None
 
     def live(self, uid: int) -> bool:
         peer = self.peers.get(uid)

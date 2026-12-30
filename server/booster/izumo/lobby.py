@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import os
-import random
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from booster.izumo.budget import Budget
 from booster.izumo.mmf import put_varint, raw
 
 GRACE_S = 30.0
 SILENT_S = 30.0
 SWEEP_S = 5.0
 MAX_PLAYERS = 8
+MAX_ENTERED = 12
+GONE_S = 600.0
+OFFER_S = 300.0
+MAX_ATTRS, MAX_ATTR_KEY, MAX_ATTR_VALUE = 64, 64, 4096
+MAX_GROUPS = 512
+MAX_CODES = 4
+MAX_RESULTS = 100
+SEARCH_RATE, SEARCH_BURST = 5.0, 60.0
 
 TARGET_KEYS = frozenset({"", "SsTk"})
 WILDCARD_KEYS = frozenset({"HostExist", "IsOpen"})
@@ -29,6 +38,8 @@ class Session:
     gone_at: float | None = None
     last_rx: float = 0.0
     friends: frozenset = frozenset()
+    real_friends: Callable[[], frozenset | None] = lambda: None
+    searches: Budget = field(default_factory=lambda: Budget(SEARCH_RATE, SEARCH_BURST))
 
     def __str__(self) -> str:
         return f"{self.sid:#x}/{self.tag.hex()}"
@@ -72,6 +83,7 @@ class Lobby:
         self.sessions: dict[tuple[int, bytes], Session] = {}
         self.rooms: dict[int, Room] = {}
         self.station = None
+        self.offers: dict[int, dict[int, float]] = {}
         self._sweeper: asyncio.TimerHandle | None = None
 
     def attach(self, sid: int, tag: bytes, peer: str, send: Callable[..., None], crypt=None) -> Session:
@@ -118,7 +130,8 @@ class Lobby:
 
     def on_cs_find_rooms_and_or(self, s: Session, vals: dict) -> None:
         wanted = [f for f in vals["fields"] if f]
-        groups = [g for g in vals["groups"] if g]
+        groups = self._search_groups(vals["groups"]) if s.searches.open(time.monotonic()) else []
+        s.searches.spend(1)
         browse = bool(groups) and not any(k in TARGET_KEYS for g in groups for k, _v, _x in g)
         found = []
         for room in self.rooms.values():
@@ -126,7 +139,30 @@ class Lobby:
                 continue
             if any(self._group_match(s, room, g) for g in groups) or (browse and self._friend_room(s, room, groups)):
                 found.append((room.id, self._room_fields(room, wanted)))
-        s.send("sc_find_rooms", rooms=found[:vals["limit"] or 16])
+        found = found[:min(vals["limit"] or 16, MAX_RESULTS)]
+        for room_id, _attrs in found:
+            self._offer(s.sid, room_id)
+        s.send("sc_find_rooms", rooms=found)
+
+    @staticmethod
+    def _search_groups(groups) -> list:
+        out, codes = [], 0
+        for group in groups:
+            codes += any(k == "SsTk" for k, _v, _x in group)
+            if group and (codes <= MAX_CODES or all(k != "SsTk" for k, _v, _x in group)):
+                out.append(group)
+        return out[:MAX_GROUPS]
+
+    def _offer(self, sid: int, room_id: int) -> None:
+        self.offers.setdefault(sid, {})[room_id] = time.monotonic() + OFFER_S
+
+    def _may_enter(self, s: Session, room: Room) -> bool:
+        if s.sid in room.entered:
+            return True
+        if len(room.entered) >= MAX_ENTERED:
+            return False
+        return (s.sid in room.members or not (room.automm or room.private)
+                or self.offers.get(s.sid, {}).get(room.id, 0.0) > time.monotonic())
 
     def _group_match(self, s: Session, room: Room, group) -> bool:
         if not all(self._cond_match(room, k, v) for k, v, _ in group):
@@ -136,9 +172,7 @@ class Lobby:
             return True
         if self._is_member(s.sid, room):
             return False
-        if keys <= WILDCARD_KEYS:
-            return self._has_friend(s, room)
-        return True
+        return "LcSg" in keys or self._has_friend(s, room)
 
     def _friend_room(self, s: Session, room: Room, groups) -> bool:
         return (not self._is_member(s.sid, room) and self._has_friend(s, room)
@@ -164,18 +198,21 @@ class Lobby:
     def on_cs_find_users_and_or(self, s: Session, vals: dict) -> None:
         wanted = [f for f in vals["fields"] if f]
         uids: list[int] = []
-        for group in vals["groups"]:
+        for group in vals["groups"][:MAX_GROUPS]:
             for k, v, _ in group:
                 b = raw(v) if k == "" else b""
                 if len(b) >= 8:
                     uids.append(int.from_bytes(b[:8], "little"))
-        uids = list(dict.fromkeys(u for u in uids if u != s.sid))
+        real = s.real_friends()
+        uids = list(dict.fromkeys(u for u in uids if u != s.sid and (real is None or u in real)))
         s.friends = frozenset(uids)
         users = []
         for sid in uids:
             rooms = [r for r in self.rooms.values() if sid in r.entered]
             if not rooms:
                 continue
+            for r in rooms:
+                self._offer(s.sid, r.id)
             attrs = []
             for f in wanted:
                 if f == "%r":
@@ -186,7 +223,7 @@ class Lobby:
                     if held is not None:
                         attrs.append((f, held[0], held[1]))
             users.append((sid, attrs))
-        s.send("sc_find_users", users=users[:vals["limit"] or 64])
+        s.send("sc_find_users", users=users[:min(vals["limit"] or 64, MAX_RESULTS)])
 
     def on_cs_stat(self, s: Session, vals: dict) -> None:
         s.send("sc_stat", stats=[])
@@ -200,6 +237,9 @@ class Lobby:
         if room is None:
             room = self.rooms[vals["room"]] = Room(vals["room"], [s.sid])
             self.log(s.peer, f"   salle {room.id} ouverte à l'entrée de {s.sid:#x}")
+        elif not self._may_enter(s, room):
+            self.log(s.peer, f"   salle {room.id} : entrée de {s.sid:#x} refusée (ni placé, ni invité, ou salle pleine)")
+            return
         for other in list(self.rooms.values()):
             if other is not room and s.sid in other.entered:
                 self._leave(other, s.sid)
@@ -207,9 +247,15 @@ class Lobby:
             room.members.append(s.sid)
         room.entered[s.sid] = s
         s.station_id = int(vals.get("c") or 0)
-        for k, v, x in vals["attrs"]:
-            room.attrs[k] = (v, x)
+        self._put_attrs(room.attrs, vals["attrs"])
         self._members_changed(room, entering=s.sid)
+
+    @staticmethod
+    def _put_attrs(target: dict, attrs) -> None:
+        for k, v, x in attrs:
+            if (len(k) <= MAX_ATTR_KEY and max(len(raw(v)), len(raw(x))) <= MAX_ATTR_VALUE
+                    and (k in target or len(target) < MAX_ATTRS)):
+                target[k] = (v, x)
 
     def on_cs_leave(self, s: Session, vals: dict) -> None:
         room = self.rooms.get(vals["room"])
@@ -218,20 +264,18 @@ class Lobby:
 
     def on_cs_rattr(self, s: Session, vals: dict) -> None:
         room = self.rooms.get(vals["room"])
-        if room is not None:
-            for k, v, x in vals["attrs"]:
-                room.attrs[k] = (v, x)
+        if room is not None and s.sid in room.entered:
+            self._put_attrs(room.attrs, vals["attrs"])
 
     def on_cs_uattr(self, s: Session, vals: dict) -> None:
-        for k, v, x in vals["attrs"]:
-            s.attrs[k] = (v, x)
+        self._put_attrs(s.attrs, vals["attrs"])
 
     def on_cs_send(self, s: Session, vals: dict) -> None:
         self._relay_send(s.sid, vals, via="TCP")
 
     def on_cs_broadcast(self, s: Session, vals: dict) -> None:
         room = self.rooms.get(vals["room"])
-        for sid in (list(room.entered) if room else ()):
+        for sid in (list(room.entered) if room and s.sid in room.entered else ()):
             if sid != s.sid:
                 self._push(sid, "sc_broadcast", room=room.id, sender=s.sid,
                            data=vals["data"], a=vals["a"])
@@ -261,7 +305,7 @@ class Lobby:
 
     def _relay_send(self, sender: int, vals: dict, via: str) -> None:
         rooms = [r for r in self.rooms.values() if sender in r.entered]
-        for tsid in vals["to"]:
+        for tsid in list(dict.fromkeys(vals["to"]))[:MAX_ENTERED]:
             if not any(tsid in r.entered for r in rooms):
                 self.log("-", f"cs_send ({via}) de {sender:#x} vers {tsid:#x} hors de ses salles : ignoré")
                 continue
@@ -291,7 +335,7 @@ class Lobby:
                          and s.sid not in r.members
                          and (r.entered or now - r.created < 20) and not self._closed(r)), None)
         if room is None:
-            room = Room(random.getrandbits(40) | 1, [s.sid], automm=cap > 0, mm_key=key, private=cap == 0)
+            room = Room(self._room_id(), [s.sid], automm=cap > 0, mm_key=key, private=cap == 0)
             self.rooms[room.id] = room
             a = 0
             self.log(s.peer, f"   salle {room.id} créée, hôte {s.sid:#x} ("
@@ -301,6 +345,11 @@ class Lobby:
             a = 2
             self.log(s.peer, f"   rejoint la salle {room.id} ({len(room.members)} membres, hôte {room.members[0]:#x})")
         s.send("sc_matchmake", room=room.id, members=list(room.members), key=self.room_address, sid2=s.sid, a=a)
+
+    def _room_id(self) -> int:
+        while (room_id := secrets.randbits(40) | 1) in self.rooms:
+            pass
+        return room_id
 
     @staticmethod
     def _closed(room: Room) -> bool:
@@ -338,6 +387,7 @@ class Lobby:
         s = room.entered.pop(sid, None)
         if sid in room.members:
             room.members.remove(sid)
+        self._offer(sid, room.id)
         self.log("-", f"{sid:#x} quitte la salle {room.id}" + (f" ({why})" if why else ""))
         if s is not None:
             self._log_relay_of(room, sid, others)
@@ -390,5 +440,16 @@ class Lobby:
                 if room.id in self.rooms and not room.entered and now - room.created > 60:
                     del self.rooms[room.id]
                     self.log("-", f"salle {room.id} abandonnée (personne n'y est entré)")
+            self._forget_gone(now_m)
         finally:
             self._start_sweeper()
+
+    def _forget_gone(self, now: float) -> None:
+        seated = {sid for room in self.rooms.values() for sid in room.entered}
+        self.sessions = {key: s for key, s in self.sessions.items()
+                         if s.send is not None or s.sid in seated or s.gone_at is None or now - s.gone_at <= GONE_S}
+        offers = {sid: {r: until for r, until in rooms.items() if until > now and r in self.rooms}
+                  for sid, rooms in self.offers.items()}
+        self.offers = {sid: rooms for sid, rooms in offers.items() if rooms}
+        if self.station is not None:
+            self.station.purge(now)
